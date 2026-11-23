@@ -1,0 +1,3664 @@
+#!/usr/bin/env bash
+# Corg Panel 一键安装脚本（面板端 / 采集端 / 添加服务器，一个文件全包）
+# 用法：
+# bash setup.sh 交互菜单
+# bash setup.sh panel 在本机安装面板
+# bash setup.sh agent <面板地址> <Token> 在本机安装采集端
+# bash setup.sh add <id> <名称> 在面板机上添加一台被监控服务器
+# bash setup.sh extract <目录> 只把内嵌的 panel.py / agent.sh 解出来（高级用法）
+set -e
+
+DEST_PANEL="/opt/corg-panel"
+DEST_AGENT="/opt/corg-agent"
+
+need_root() {
+if test "$(id -u)" != "0"; then
+echo "请用 root 运行" >&2
+exit 1
+fi
+}
+
+need_panel() {
+if test ! -f "$DEST_PANEL/config.json"; then
+echo "⚠ 本机没有安装面板（面板的配置和数据都在面板机的 $DEST_PANEL 里），这个功能要在面板机上运行" >&2
+return 1
+fi
+}
+
+install_shortcut() {
+# 把 setup.sh 自己装成系统命令 corg：以后输 corg 就能调出菜单
+local self=""
+self=$(readlink -f "$0" 2>/dev/null || echo "")
+case "$self" in
+*setup.sh|*/corg)
+if test -f "$self"; then
+if cp "$self" /usr/local/bin/corg 2>/dev/null; then
+chmod +x /usr/local/bin/corg 2>/dev/null || true
+echo "⌨ 快捷命令已装好：以后输 corg 就能打开这个菜单"
+fi
+fi
+;;
+esac
+}
+
+ask_secret() {
+# ask_secret "提示" 变量名 —— 静默输入（给 Token 这类敏感内容用，不回显）
+local prompt="$1" var="$2" val=""
+if test -e /dev/tty; then
+printf '%s' "$prompt" > /dev/tty
+IFS= read -r -s val < /dev/tty || true
+echo > /dev/tty
+else
+printf '%s' "$prompt"
+read -r val || true
+fi
+printf -v "$var" '%s' "$val"
+}
+
+ask() {
+# ask "提示" 变量名 —— curl 管道运行时从 /dev/tty 读
+local prompt="$1" var="$2" val=""
+if test -e /dev/tty; then
+printf '%s' "$prompt" > /dev/tty
+read -r val < /dev/tty || true
+else
+printf '%s' "$prompt"
+read -r val || true
+fi
+eval "$var=\"\$val\""
+}
+
+write_panel_py() {
+mkdir -p "$1"
+cat > "$1/panel.py" <<'CORG_PANEL_PY_EOF'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Corg Panel —— 轻量服务器监控面板（服务端）
+设计原则：只有 Agent 主动上报，面板不向服务器下发任何命令，没有远程执行通道。
+仅使用 Python 标准库，无需 pip 安装任何东西。
+"""
+import base64
+import calendar
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.environ.get("CORG_PANEL_CONFIG", os.path.join(BASE, "config.json"))
+DB_PATH = os.environ.get("CORG_PANEL_DB", os.path.join(BASE, "panel.db"))
+LATEST_PATH = os.path.join(BASE, "latest.json")
+AGENT_DL_PATH = os.path.join(BASE, "agent.sh")
+UPDATER_PATH = os.path.join(BASE, "updater.sh")
+UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
+
+LOCK = threading.Lock()
+STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
+
+
+def load_config():
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_config(cfg):
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+_CFG_MTIME = {"t": None}
+_CFG_LOCK = threading.Lock()
+
+
+def maybe_reload_config(cfg):
+    """config.json 被改过（比如刚用 add-server 建了档）就自动重新加载，不用重启面板。"""
+    try:
+        mt = os.path.getmtime(CONFIG_PATH)
+    except OSError:
+        return
+    if _CFG_MTIME["t"] is None:
+        _CFG_MTIME["t"] = mt
+        return
+    if mt != _CFG_MTIME["t"]:
+        with _CFG_LOCK:
+            if mt != _CFG_MTIME["t"]:
+                try:
+                    new = load_config()
+                except Exception:
+                    return
+                cfg.clear()
+                cfg.update(new)
+                _CFG_MTIME["t"] = mt
+
+
+def latest_versions():
+    """读 updater 写下的最新版本（agent/panel 的 SHA-256 + 提交号）。没有就返回空 dict。"""
+    try:
+        with open(LATEST_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            return d
+    except Exception:
+        pass
+    return {}
+
+
+def update_status():
+    """读 updater 写下的最近一次同步状态。没有就返回空 dict。"""
+    try:
+        with open(UPDATE_STATUS_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            return d
+    except Exception:
+        pass
+    return {}
+
+
+# ---------- 数据库 ----------
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("CREATE TABLE IF NOT EXISTS reports (server_id TEXT, ts INTEGER, rx_total INTEGER, tx_total INTEGER)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_reports ON reports(server_id, ts)")
+    conn.execute("CREATE TABLE IF NOT EXISTS monthly (server_id TEXT, period TEXT, rx_bytes INTEGER DEFAULT 0, tx_bytes INTEGER DEFAULT 0, PRIMARY KEY(server_id, period))")
+    conn.execute("CREATE TABLE IF NOT EXISTS sent_alerts (key TEXT PRIMARY KEY, ts INTEGER)")
+    conn.execute("CREATE TABLE IF NOT EXISTS events (ts INTEGER, server_id TEXT, kind TEXT, text TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS pairing (agent_id TEXT PRIMARY KEY, hostname TEXT, ip TEXT, first_ts INTEGER, last_ts INTEGER)")
+    conn.execute("CREATE TABLE IF NOT EXISTS bindings (agent_id TEXT PRIMARY KEY, server_id TEXT)")
+    return conn
+
+
+def db_add_event(server_id, kind, text):
+    try:
+        conn = db()
+        conn.execute("INSERT INTO events VALUES (?,?,?,?)", (int(time.time()), server_id, kind, text))
+        conn.execute("DELETE FROM events WHERE rowid NOT IN (SELECT rowid FROM events ORDER BY ts DESC LIMIT 200)")
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+def db_insert_report(server_id, ts, rx_total, tx_total):
+    conn = db()
+    conn.execute("INSERT INTO reports VALUES (?,?,?,?)", (server_id, ts, rx_total, tx_total))
+    # 只保留 48 小时原始记录，SLA 计算足够用
+    conn.execute("DELETE FROM reports WHERE ts < ?", (ts - 48 * 3600,))
+    conn.commit()
+    conn.close()
+
+
+def db_add_monthly(server_id, period, drx, dtx):
+    conn = db()
+    conn.execute(
+        "INSERT INTO monthly(server_id, period, rx_bytes, tx_bytes) VALUES (?,?,?,?) "
+        "ON CONFLICT(server_id, period) DO UPDATE SET rx_bytes = rx_bytes + excluded.rx_bytes, tx_bytes = tx_bytes + excluded.tx_bytes",
+        (server_id, period, drx, dtx),
+    )
+    conn.commit()
+    conn.close()
+
+
+def db_get_monthly(server_id, period):
+    conn = db()
+    row = conn.execute("SELECT rx_bytes, tx_bytes FROM monthly WHERE server_id=? AND period=?", (server_id, period)).fetchone()
+    conn.close()
+    return (row[0], row[1]) if row else (0, 0)
+
+
+def db_sla(server_id, now_ts):
+    """最近 24 小时在线率：48 个半小时格子，有上报即算在线。"""
+    conn = db()
+    rows = conn.execute("SELECT ts FROM reports WHERE server_id=? AND ts>=?", (server_id, now_ts - 24 * 3600)).fetchall()
+    first = conn.execute("SELECT MIN(ts) FROM reports WHERE server_id=?", (server_id,)).fetchone()[0]
+    conn.close()
+    start = now_ts - 24 * 3600
+    if first and first > start:
+        start = first
+    total_slots = max(1, int((now_ts - start) // 1800) + 1)
+    ok = set()
+    for (ts,) in rows:
+        slot = int((ts - (now_ts - 24 * 3600)) // 1800)
+        if 0 <= slot < 48:
+            ok.add(slot)
+    blocks = []
+    base_slot = int((start - (now_ts - 24 * 3600)) // 1800)
+    for i in range(48):
+        if i < base_slot:
+            blocks.append(None)  # 还没开始监控的时段，不计入
+        else:
+            blocks.append(1 if i in ok else 0)
+    valid = [b for b in blocks if b is not None]
+    pct = (sum(valid) / len(valid) * 100) if valid else 0.0
+    return pct, blocks
+
+
+# ---------- 告警推送 ----------
+def fmt_gb(n):
+    n = float(n)
+    if n < 10 * 1024 * 1024:
+        return "%.1f MiB" % (n / (1024 ** 2))
+    return "%.2f GiB" % (n / (1024 ** 3))
+
+
+def alert_sent(key):
+    conn = db()
+    row = conn.execute("SELECT 1 FROM sent_alerts WHERE key=?", (key,)).fetchone()
+    conn.close()
+    return row is not None
+
+
+def mark_alert(key):
+    conn = db()
+    conn.execute("INSERT OR IGNORE INTO sent_alerts VALUES (?,?)", (key, int(time.time())))
+    conn.commit()
+    conn.close()
+
+
+def clear_alert(key):
+    conn = db()
+    conn.execute("DELETE FROM sent_alerts WHERE key=?", (key,))
+    conn.commit()
+    conn.close()
+
+
+def notify(cfg, text):
+    """把一条告警发到配置好的通道（Telegram / Server酱 / 通用 Webhook），哪个配了发哪个。"""
+    alerts = cfg.get("alerts", {})
+    tg = alerts.get("telegram") or {}
+    if tg.get("bot_token") and tg.get("chat_id"):
+        try:
+            data = urllib.parse.urlencode({"chat_id": tg["chat_id"], "text": text}).encode()
+            req = urllib.request.Request("https://api.telegram.org/bot%s/sendMessage" % tg["bot_token"], data=data)
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception as e:
+            print("Telegram 推送失败:", e, file=sys.stderr)
+    sckey = alerts.get("serverchan_sendkey")
+    if sckey:
+        try:
+            first, _, rest = text.partition("\n")
+            data = urllib.parse.urlencode({"title": first, "desp": rest or first}).encode()
+            req = urllib.request.Request("https://sctapi.ftqq.com/%s.send" % sckey, data=data)
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception as e:
+            print("Server酱推送失败:", e, file=sys.stderr)
+    hook = alerts.get("webhook_url")
+    if hook:
+        try:
+            body = json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(hook, data=body, headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception as e:
+            print("Webhook 推送失败:", e, file=sys.stderr)
+
+
+def monthly_used(srv, pkey, mrx, mtx):
+    if str(srv.get("vnstat_period", "")) == pkey:
+        mrx += int(srv.get("vnstat_rx", 0) or 0)
+        mtx += int(srv.get("vnstat_tx", 0) or 0)
+    mode = srv.get("net_mode", "tx")
+    used = {"tx": mtx, "rx": mrx, "both": mrx + mtx, "max": max(mrx, mtx)}.get(mode, mtx)
+    if str(srv.get("used_offset_period", "")) == pkey:
+        used += int(srv.get("used_offset", 0) or 0)
+    return used
+
+
+def check_alerts(cfg):
+    alerts = cfg.get("alerts", {})
+    if not alerts.get("enabled", True):
+        return
+    now = int(time.time())
+    now_dt = datetime.fromtimestamp(now)
+    thresholds = alerts.get("traffic_thresholds", [80, 90, 100])
+    offline_sec = float(alerts.get("offline_minutes", 5)) * 60
+    for srv in cfg.get("servers", []):
+        sid = srv["id"]
+        name = srv.get("name", sid)
+        # 流量阈值：每个阈值每个周期只发一次
+        quota = float(srv.get("quota_gb", 0)) * (1024 ** 3)
+        if quota > 0:
+            ps = period_start(now_dt, srv.get("reset_day", 1))
+            pkey = ps.strftime("%Y-%m-%d")
+            mrx, mtx = db_get_monthly(sid, pkey)
+            used = monthly_used(srv, pkey, mrx, mtx)
+            pct = used / quota * 100
+            for th in thresholds:
+                key = "traffic:%s:%s:%s" % (sid, pkey, th)
+                if pct >= float(th) and not alert_sent(key):
+                    msg = "⚠️ 流量告警：%s 本周期已用 %.1f%%（%s / %s），达到 %s%% 阈值" % (name, pct, fmt_gb(used), fmt_gb(quota), th)
+                    notify(cfg, msg)
+                    mark_alert(key)
+                    db_add_event(sid, "traffic", msg)
+        # 离线 / 恢复
+        last_ts = STATE.get(sid, {}).get("last_ts", 0)
+        okey = "offline:%s" % sid
+        if last_ts and now - last_ts > offline_sec:
+            if not alert_sent(okey):
+                msg = "🔴 离线告警：%s 已超过 %d 分钟没有上报，最后在线 %s" % (
+                    name, int(offline_sec // 60), datetime.fromtimestamp(last_ts).strftime("%m-%d %H:%M"))
+                notify(cfg, msg)
+                mark_alert(okey)
+                db_add_event(sid, "offline", msg)
+        elif last_ts and alert_sent(okey):
+            msg = "🟢 已恢复：%s 重新上线" % name
+            notify(cfg, msg)
+            clear_alert(okey)
+            db_add_event(sid, "online", msg)
+        # 磁盘告警：用到 90% 以上，每天最多提醒一次
+        payload = STATE.get(sid, {}).get("payload", {})
+        dtotal = float(payload.get("disk_total", 0) or 0)
+        dused = float(payload.get("disk_used", 0) or 0)
+        if dtotal > 0:
+            dpct = dused / dtotal * 100
+            dkey = "disk:%s:%s" % (sid, now_dt.strftime("%Y-%m-%d"))
+            if dpct >= 90 and not alert_sent(dkey):
+                msg = "💽 磁盘告警：%s 磁盘已用 %.1f%%（%s / %s），快满了" % (name, dpct, fmt_gb(dused), fmt_gb(dtotal))
+                notify(cfg, msg)
+                mark_alert(dkey)
+                db_add_event(sid, "disk", msg)
+        # 到期提醒：剩 7 / 3 / 1 天和已过期各提醒一次（同一到期日）
+        exp = (srv.get("expire_date") or "").strip()
+        if exp:
+            try:
+                exp_dt = datetime.strptime(exp, "%Y-%m-%d").date()
+                days_left = (exp_dt - now_dt.date()).days
+                if days_left < 0:
+                    ekey = "expiry:%s:%s:past" % (sid, exp)
+                    if not alert_sent(ekey):
+                        msg = "⏰ 已过期：%s 已于 %s 到期（过期 %d 天），请尽快续费" % (name, exp, -days_left)
+                        notify(cfg, msg)
+                        mark_alert(ekey)
+                        db_add_event(sid, "expiry", msg)
+                else:
+                    for th in (7, 3, 1, 0):
+                        ekey = "expiry:%s:%s:%s" % (sid, exp, th)
+                        if days_left <= th and not alert_sent(ekey):
+                            if days_left == 0:
+                                msg = "⏰ 今天到期：%s 今天（%s）到期，请尽快续费" % (name, exp)
+                            else:
+                                msg = "⏰ 即将到期：%s 将于 %s 到期，只剩 %d 天" % (name, exp, days_left)
+                            notify(cfg, msg)
+                            mark_alert(ekey)
+                            db_add_event(sid, "expiry", msg)
+                            break
+            except ValueError:
+                pass
+
+
+def alert_loop(cfg):
+    interval = float(cfg.get("alerts", {}).get("check_seconds", 60))
+    while True:
+        try:
+            check_alerts(cfg)
+        except Exception as e:
+            print("告警检查出错:", e, file=sys.stderr)
+        time.sleep(interval)
+
+
+# ---------- 登录失败计数 ----------
+LOGIN_FAILS = {}  # ip -> [ts, ...]（带错误密码的登录尝试）
+LOGIN_ALERTED = {}  # ip -> 上次提醒 ts
+
+
+# ---------- 流量周期（按重置日） ----------
+def period_start(dt, reset_day):
+    reset_day = max(1, min(28, int(reset_day or 1)))
+    if dt.day >= reset_day:
+        return dt.replace(day=reset_day, hour=0, minute=0, second=0, microsecond=0)
+    first = dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    prev_last = first - timedelta(days=1)
+    return prev_last.replace(day=reset_day, hour=0, minute=0, second=0, microsecond=0)
+
+
+def next_reset(dt, reset_day):
+    ps = period_start(dt, reset_day)
+    year, month = ps.year, ps.month + 1
+    if month > 12:
+        year, month = year + 1, 1
+    day = min(max(1, min(28, int(reset_day or 1))), calendar.monthrange(year, month)[1])
+    return ps.replace(year=year, month=month, day=day)
+
+
+# ---------- 上报处理 ----------
+def handle_report(srv, payload, cfg=None):
+    now = int(time.time())
+    rx = int(payload.get("rx_total", 0))
+    tx = int(payload.get("tx_total", 0))
+    with LOCK:
+        st = STATE.setdefault(srv["id"], {"speed_hist": []})
+        rx_speed = tx_speed = 0.0
+        if "last_ts" in st:
+            dt = max(1, now - st["last_ts"])
+            drx = rx - st["last_rx"]
+            dtx = tx - st["last_tx"]
+            if drx < 0:
+                drx = rx  # 计数器回绕/重启后从当前值重新累计
+            if dtx < 0:
+                dtx = tx
+            rx_speed = drx / dt
+            tx_speed = dtx / dt
+            pkey = period_start(datetime.fromtimestamp(now), srv.get("reset_day", 1)).strftime("%Y-%m-%d")
+            db_add_monthly(srv["id"], pkey, drx, dtx)
+        st["last_ts"] = now
+        st["last_rx"] = rx
+        st["last_tx"] = tx
+        st["rx_speed"] = rx_speed
+        st["tx_speed"] = tx_speed
+        st["payload"] = payload
+        st["speed_hist"].append(round(rx_speed + tx_speed, 1))
+        st["speed_hist"] = st["speed_hist"][-60:]
+    vrx = payload.get("vnstat_rx")
+    vtx = payload.get("vnstat_tx")
+    if vrx is not None and vtx is not None and cfg is not None:
+        try:
+            if int(srv.get("reset_day", 1) or 1) == 1:
+                pkey_v = period_start(datetime.fromtimestamp(now), 1).strftime("%Y-%m-%d")
+                crx, ctx2 = db_get_monthly(srv["id"], pkey_v)
+                off_rx = max(0, int(vrx) - crx)
+                off_tx = max(0, int(vtx) - ctx2)
+                if (str(srv.get("vnstat_period", "")) != pkey_v
+                        or abs(int(srv.get("vnstat_rx", 0) or 0) - off_rx) > 1048576
+                        or abs(int(srv.get("vnstat_tx", 0) or 0) - off_tx) > 1048576):
+                    srv["vnstat_rx"] = off_rx
+                    srv["vnstat_tx"] = off_tx
+                    srv["vnstat_period"] = pkey_v
+                    save_config(cfg)
+        except Exception:
+            pass
+    os_name = str(payload.get("os") or "").strip()
+    if os_name and cfg is not None and os_name != (srv.get("os") or ""):
+        srv["os"] = os_name
+        try:
+            save_config(cfg)
+        except Exception:
+            pass
+    ip = str(payload.get("ip") or "").strip()
+    if ip and cfg is not None:
+        old_ip = srv.get("last_ip") or ""
+        if old_ip != ip:
+            srv["last_ip"] = ip
+            try:
+                save_config(cfg)
+            except Exception:
+                pass
+            if old_ip:
+                msg = "🌐 IP 变更：%s 的出口 IP 从 %s 变成了 %s" % (srv.get("name", srv["id"]), old_ip, ip)
+                if cfg.get("alerts", {}).get("enabled", True):
+                    notify(cfg, msg)
+                db_add_event(srv["id"], "ip", msg)
+    db_insert_report(srv["id"], now, rx, tx)
+
+
+def throttle_instruction(srv, now):
+    """算出当前该给 agent 下发的限速指令。只读配置和月度用量，不改任何东西。"""
+    now_dt = datetime.fromtimestamp(now)
+    rd = int(srv.get("reset_day", 1) or 1)
+    pkey = period_start(now_dt, rd).strftime("%Y-%m-%d")
+    mrx, mtx = db_get_monthly(srv["id"], pkey)
+    used = monthly_used(srv, pkey, mrx, mtx)
+    quota = float(srv.get("quota_gb", 0)) * (1024 ** 3)
+    pct = (used / quota * 100) if quota > 0 else 0.0
+    th = srv.get("throttle") or {}
+    co = srv.get("cutoff") or {}
+    cleared_until = int(srv.get("throttle_cleared_until", 0) or 0)
+    mode = "none"
+    limit_mbps = 0
+    if quota > 0 and cleared_until <= now:
+        if co.get("enabled") and pct >= float(co.get("pct", 95) or 95):
+            mode = "cutoff"
+        elif th.get("enabled") and pct >= float(th.get("pct", 80) or 80):
+            mode = "limit"
+            limit_mbps = int(th.get("mbps", 5) or 5)
+    return {
+        "mode": mode, "limit_mbps": limit_mbps,
+        "pct": round(pct, 1),
+        "limit_pct": float(th.get("pct", 80) or 80),
+        "cutoff_pct": float(co.get("pct", 95) or 95),
+        "limit_enabled": bool(th.get("enabled")),
+        "cutoff_enabled": bool(co.get("enabled")),
+        "reset_day": rd, "period": pkey,
+    }
+
+
+def server_view(srv, now):
+    st = STATE.get(srv["id"], {})
+    p = st.get("payload", {})
+    last_ts = st.get("last_ts", 0)
+    online = bool(last_ts and now - last_ts <= 150)
+    now_dt = datetime.fromtimestamp(now)
+    ps = period_start(now_dt, srv.get("reset_day", 1))
+    nr = next_reset(now_dt, srv.get("reset_day", 1))
+    mrx, mtx = db_get_monthly(srv["id"], ps.strftime("%Y-%m-%d"))
+    mode = srv.get("net_mode", "tx")
+    used = monthly_used(srv, ps.strftime("%Y-%m-%d"), mrx, mtx)
+    quota = float(srv.get("quota_gb", 0)) * (1024 ** 3)
+    sla_pct, sla_blocks = db_sla(srv["id"], now) if last_ts else (0.0, [None] * 48)
+    exp = (srv.get("expire_date") or "").strip()
+    exp_days = None
+    if exp:
+        try:
+            exp_days = (datetime.strptime(exp, "%Y-%m-%d").date() - now_dt.date()).days
+        except ValueError:
+            exp_days = None
+    return {
+        "id": srv["id"],
+        "name": srv.get("name", srv["id"]),
+        "flag": srv.get("flag", ""),
+        "country": srv.get("country", ""),
+        "tags": srv.get("tags", []),
+        "online": online,
+        "last_ts": last_ts,
+        "cpu_model": p.get("cpu_model", ""),
+        "os": p.get("os", "") or srv.get("os", ""),
+        "cores": p.get("cores", 0),
+        "cpu_pct": p.get("cpu_pct", 0),
+        "mem_used": p.get("mem_used", 0),
+        "mem_total": p.get("mem_total", 0),
+        "disk_used": p.get("disk_used", 0),
+        "disk_total": p.get("disk_total", 0),
+        "rx_speed": st.get("rx_speed", 0.0),
+        "tx_speed": st.get("tx_speed", 0.0),
+        "load1": p.get("load1", 0),
+        "tcp": p.get("tcp", 0),
+        "uptime_sec": p.get("uptime_sec", 0),
+        "pings": p.get("pings", []),
+        "tcp_retrans": p.get("tcp_retrans"),
+        "spark": st.get("speed_hist", []),
+        "monthly": {
+            "used": used,
+            "quota": quota,
+            "pct": (used / quota * 100) if quota > 0 else 0.0,
+            "mode": mode,
+            "reset_day": srv.get("reset_day", 1),
+            "days_left": max(0, (nr - now_dt).days),
+        },
+        "sla_pct": round(sla_pct, 2),
+        "sla_blocks": sla_blocks,
+        "ip": p.get("ip", "") or srv.get("last_ip", ""),
+        "expire_date": exp,
+        "expire_days": exp_days,
+        "throttle": throttle_instruction(srv, now),
+        "throttle_applied": p.get("throttle_state", ""),
+        "agent_sha": p.get("agent_sha", ""),
+        "agent_latest_sha": latest_versions().get("agent_sha", ""),
+    }
+
+
+# ---------- HTTP ----------
+DASHBOARD_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="__SITE_TITLE__">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="__BG_COLOR__">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000">
+<meta name="color-scheme" content="light dark">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<title>__SITE_TITLE__</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: __BG_COLOR__; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; color: #2b3440; padding: 18px; }
+  h1 { font-size: 17px; font-weight: 600; margin: 2px 2px 14px; color: #3a4656; }
+  h1 small { color: #8a97a5; font-weight: 400; font-size: 12px; margin-left: 8px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 14px; position: relative; }
+  .drop-ph { border: 2px dashed #b9c4cf; border-radius: 14px; background: rgba(43,52,64,.05); box-sizing: border-box; }
+  body.dragging .card { animation: none; }
+  .card { background: #fff; border: 1px solid #dde4ea; border-radius: 14px; padding: 14px 16px 12px; box-shadow: 0 1px 3px rgba(30,50,80,.05); -webkit-touch-callout: none; }
+  .head { display: flex; align-items: center; gap: 7px; }
+  .flag { font-size: 17px; }
+  .flagimg { width: 23px; height: auto; border-radius: 3px; display: block; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #2fbf71; flex: none; }
+  .dot.off { background: #c3ccd4; }
+  .name { font-size: 16px; font-weight: 700; color: #1f2937; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .uptime { margin-left: auto; font-size: 12px; color: #66788c; background: #f2f5f8; border-radius: 6px; padding: 2px 7px; white-space: nowrap; }
+  .tags { display: flex; gap: 6px; margin: 9px 0 4px; flex-wrap: wrap; align-items: center; }
+  .tag { font-size: 11px; color: #5b7186; background: #eef3f7; border: 1px solid #dfe7ee; border-radius: 5px; padding: 1px 6px; }
+  .tag.green { color: #1d9e5f; background: #e7f7ee; border-color: #cdeeda; margin-left: auto; }
+  .row { margin-top: 9px; }
+  .row .lab { display: flex; justify-content: space-between; font-size: 12.5px; color: #54687c; }
+  .row .lab b { color: #2b3440; font-weight: 600; }
+  .bar { height: 6px; background: #e7edf2; border-radius: 3px; margin-top: 4px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: linear-gradient(90deg, #5b9bd5, #3a7cc0); border-radius: 3px; }
+  .bar i.warn { background: linear-gradient(90deg, #e0a23e, #d98a1f); }
+  .bar i.bad { background: linear-gradient(90deg, #dd5f4e, #c93a2a); }
+  .spark { margin-top: 10px; border-top: 1px dashed #e3eaf0; border-bottom: 1px dashed #e3eaf0; padding: 4px 0 0; }
+  .net { display: flex; gap: 14px; font-size: 12.5px; color: #54687c; margin-top: 8px; flex-wrap: wrap; }
+  .net b { color: #2b3440; font-weight: 600; }
+  .month { display: flex; justify-content: space-between; font-size: 12.5px; color: #54687c; margin-top: 7px; }
+  .month b { color: #2b3440; font-weight: 600; }
+  .pings { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
+  .pill { font-size: 11.5px; border-radius: 5px; padding: 2px 8px; min-width: 80px; text-align: center; box-sizing: border-box; }
+  .pill.good { background: #fdf3e3; color: #9a6a14; }
+  .pill.mid { background: #fdeeda; color: #b35c12; }
+  .pill.bad { background: #fdeceb; color: #b3352a; }
+  .pill.none { background: #eef1f4; color: #8a97a5; }
+  .lossrow { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; align-items: center; }
+  .pings .lab, .lossrow .lab { font-size: 11.5px; color: #8a97a5; flex-shrink: 0; }
+  .lpill { font-size: 11.5px; border-radius: 5px; padding: 2px 8px; min-width: 80px; text-align: center; box-sizing: border-box; }
+  .lpill.ok { background: #dcf5e8; color: #177245; }
+  .lpill.mid { background: #fdf3e3; color: #9a6a14; }
+  .lpill.bad { background: #fdeceb; color: #b3352a; }
+  .lpill.none { background: #eef1f4; color: #8a97a5; }
+  .osline { font-size: 12px; color: #54687c; margin-top: 3px; }
+  .sla { display: flex; align-items: center; gap: 8px; margin-top: 11px; }
+  .sla .lab { font-size: 12px; color: #54687c; white-space: nowrap; }
+  .blocks { display: flex; gap: 2px; flex: 1; }
+  .blocks i { flex: 1; height: 14px; border-radius: 2px; background: #2fbf71; }
+  .blocks i.down { background: #e8a09a; }
+  .blocks i.na { background: #edf1f4; }
+  .sla .pct { font-size: 12px; font-weight: 700; color: #1d9e5f; background: #e7f7ee; border-radius: 5px; padding: 1px 6px; white-space: nowrap; }
+  .off-note { color: #a33; font-size: 12px; margin-top: 8px; }
+  .summary { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 2px 14px; }
+  .summary span { font-size: 12.5px; color: #54687c; background: #fff; border: 1px solid #dde4ea; border-radius: 999px; padding: 4px 12px; }
+  .summary b { color: #2b3440; }
+  .pairbar { display: none; background: #fff7e6; border: 1px solid #f0d9a8; color: #8a6414; border-radius: 10px; padding: 9px 13px; font-size: 13px; margin: 0 2px 12px; }
+  .events { margin-top: 18px; background: #fff; border: 1px solid #dde4ea; border-radius: 14px; padding: 12px 16px; }
+  .events h2 { font-size: 13.5px; color: #3a4656; margin-bottom: 6px; }
+  .events .ev { font-size: 12.5px; color: #54687c; padding: 3px 0; border-top: 1px dashed #edf1f4; }
+  .events .et { color: #93a3b1; margin-right: 8px; }
+  .tag.warn { color: #b35c12; background: #fdeeda; border-color: #f3d3ac; }
+  .tag.bad { color: #b3352a; background: #fdeceb; border-color: #f3c1bb; }
+  .sortbtn { float: right; font-size: 13px; color: #3a7cc0; background: #fff; border: 1px solid #c9d8e6; border-radius: 999px; padding: 4px 14px; cursor: pointer; }
+  .sortbtn.done { background: #2563eb; color: #fff; border-color: #2563eb; }
+  .sortbar { display: none; background: #dbeafe; color: #1e40af; border-radius: 10px; padding: 8px 13px; font-size: 13px; margin: 0 2px 12px; }
+  body.editing .sortbar { display: block; }
+  body.editing .card { animation: jiggle .35s ease-in-out infinite; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  body.editing .card.dragging { animation: none; cursor: grabbing; box-shadow: 0 10px 24px rgba(30,50,80,.25); opacity: .96; position: relative; z-index: 5; will-change: transform; }
+  body.editing .grip { display: inline-block; }
+  .grip { display: none; color: #9fb0c0; font-size: 15px; letter-spacing: 1px; }
+  @keyframes jiggle { 0% { transform: rotate(-.5deg); } 50% { transform: rotate(.5deg); } 100% { transform: rotate(-.5deg); } }
+  .throttlebar { display: flex; align-items: center; gap: 10px; border-radius: 10px; padding: 9px 12px; font-size: 13px; margin-top: 11px; }
+  .throttlebar.limit { background: #fff7e6; color: #b45309; }
+  .throttlebar.cutoff { background: #fdeceb; color: #991b1b; }
+  .throttlebar.held { background: #eef3f7; color: #54687c; }
+  .throttlebar .pill2 { font-weight: 700; background: rgba(0,0,0,.08); border-radius: 6px; padding: 2px 8px; white-space: nowrap; }
+  .throttlebar .info { flex: 1; }
+  .unthrottle { flex: none; border: 0; border-radius: 8px; background: #dc2626; color: #fff; font-size: 13px; padding: 6px 12px; cursor: pointer; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #000; color: #e5e5ea; }
+    h1 { color: #e5e5ea; }
+    h1 small { color: #8e8e93; }
+    .card { background: #1c1c1e; border-color: #38383a; box-shadow: none; }
+    .name { color: #fff; }
+    .uptime { color: #8e8e93; background: #2c2c2e; }
+    .osline { color: #aeaeb2; }
+    .row .lab { color: #aeaeb2; }
+    .row .lab b { color: #fff; }
+    .bar { background: #3a3a3c; }
+    .spark { border-top-color: #2c2c2e; border-bottom-color: #2c2c2e; }
+    .net { color: #aeaeb2; }
+    .net b { color: #fff; }
+    .month { color: #aeaeb2; }
+    .month b { color: #fff; }
+    .tag { color: #aeaeb2; background: #2c2c2e; border-color: #38383a; }
+    .tag.green { color: #4ade80; background: #1c3a26; border-color: #2a5238; }
+    .tag.warn { color: #f0b429; background: #33270f; border-color: #5a4517; }
+    .tag.bad { color: #ff8a80; background: #3d1f1c; border-color: #5c2b26; }
+    .pill.good { background: #33270f; color: #e5a83d; }
+    .pill.mid { background: #3a2313; color: #e07b39; }
+    .pill.bad { background: #3d1f1c; color: #ff8a80; }
+    .pill.none { background: #2c2c2e; color: #8e8e93; }
+    .lpill.ok { background: #123d2a; color: #7ddba8; }
+    .lpill.mid { background: #33270f; color: #e5a83d; }
+    .lpill.bad { background: #3d1f1c; color: #ff8a80; }
+    .lpill.none { background: #2c2c2e; color: #8e8e93; }
+    .sla .lab { color: #aeaeb2; }
+    .blocks i.down { background: #7a3a34; }
+    .blocks i.na { background: #2c2c2e; }
+    .sla .pct { color: #4ade80; background: #1c3a26; }
+    .off-note { color: #ff8a80; }
+    .summary span { color: #aeaeb2; background: #1c1c1e; border-color: #38383a; }
+    .summary b { color: #fff; }
+    .pairbar { background: #33270f; border-color: #5a4517; color: #e5a83d; }
+    .sortbar { background: #12294d; color: #7fb3ff; }
+    .sortbtn { color: #5ac8fa; background: #1c1c1e; border-color: #38383a; }
+    .sortbtn.done { background: #0a84ff; color: #fff; border-color: #0a84ff; }
+    .events { background: #1c1c1e; border-color: #38383a; }
+    .events h2 { color: #e5e5ea; }
+    .events .ev { color: #aeaeb2; border-top-color: #2c2c2e; }
+    .events .et { color: #8e8e93; }
+    .grip { color: #636366; }
+    .throttlebar.limit { background: #33270f; color: #e5a83d; }
+    .throttlebar.cutoff { background: #3d1f1c; color: #ff8a80; }
+    .throttlebar.held { background: #2c2c2e; color: #aeaeb2; }
+    .drop-ph { border-color: #48484a; background: rgba(255,255,255,.05); }
+    .dot.off { background: #48484a; }
+    body.editing .card.dragging { box-shadow: 0 10px 24px rgba(0,0,0,.6); }
+  }
+</style>
+</head>
+<body>
+<h1><button class="sortbtn" id="sortBtn" type="button">排序</button>__SITE_TITLE__<small id="clock"></small></h1>
+<div class="pairbar" id="pairbar"></div>
+<div class="sortbar" id="sortbar">拖动卡片调整顺序，松手自动保存，点右上角“完成”退出</div>
+<div class="summary" id="summary"></div>
+<div class="grid" id="grid"></div>
+<div class="events"><h2>最近事件</h2><div id="events"><div class="ev">暂无事件</div></div></div>
+<script>
+function fmtBytes(n, dec) {
+  if (n === null || n === undefined) return "-";
+  const u = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0; n = Number(n);
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(dec === undefined ? (i === 0 ? 0 : 2) : dec) + " " + u[i];
+}
+function fmtSpeed(n) {
+  const u = ["B/s", "KiB/s", "MiB/s", "GiB/s"];
+  let i = 0; n = Number(n || 0);
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? Math.round(n) : n.toFixed(1)) + " " + u[i];
+}
+function fmtUptime(s) {
+  if (!s) return "-";
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return d > 0 ? d + "d " + h + "h" : (h > 0 ? h + "h " + m + "m" : m + "m");
+}
+function barClass(p) { return p >= 90 ? "bad" : (p >= 70 ? "warn" : ""); }
+function sparkSVG(data) {
+  if (!data || data.length < 2) return '<svg width="100%" height="34"></svg>';
+  const w = 300, h = 34, max = Math.max.apply(null, data) * 1.15 || 1;
+  const pts = data.map((v, i) => (i / (data.length - 1) * w).toFixed(1) + "," + (h - 3 - v / max * (h - 8)).toFixed(1)).join(" ");
+  return '<svg width="100%" height="34" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none">' +
+    '<polyline points="' + pts + '" fill="none" stroke="#8fb8dd" stroke-width="1.5"/></svg>';
+}
+function throttleBar(s) {
+  var t = s.throttle || { mode: "none" };
+  var applied = s.throttle_applied || "";
+  if (applied === "held") return '<div class="throttlebar held"><span class="pill2">已手动解除</span><span class="info">已在服务器本地手动解除，本周期内不再执行</span></div>';
+  if (t.mode === "limit") return '<div class="throttlebar limit"><span class="pill2">限速中</span><span class="info">' + t.limit_mbps + ' Mbps · 已达 ' + t.pct + '%（触发线 ' + t.limit_pct + '%）</span><button class="unthrottle" onclick="unthrottle(\'' + s.id + '\')">解除限速</button></div>';
+  if (t.mode === "cutoff") return '<div class="throttlebar cutoff"><span class="pill2">保底断流</span><span class="info">仅 SSH 1 Mbps + 面板在线 · 已达 ' + t.pct + '%（断流线 ' + t.cutoff_pct + '%）</span><button class="unthrottle" onclick="unthrottle(\'' + s.id + '\')">解除断流</button></div>';
+  return "";
+}
+function unthrottle(id) {
+  fetch("/api/unthrottle", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ server_id: id }) }).then(function () { tick(); }).catch(function () {});
+}
+function render(servers) {
+  document.getElementById("clock").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN");
+  const onlineN = servers.filter(s => s.online).length;
+  let totalUsed = 0; servers.forEach(s => { totalUsed += s.monthly.used || 0; });
+  let near = null; servers.forEach(s => { if (s.expire_days !== null && s.expire_days !== undefined && (near === null || s.expire_days < near.expire_days)) near = s; });
+  document.getElementById("summary").innerHTML =
+    "<span>在线 <b>" + onlineN + " / " + servers.length + "</b></span>" +
+    "<span>本月总流量 <b>" + fmtBytes(totalUsed) + "</b></span>" +
+    (near ? "<span>最近到期 <b>" + near.name + "</b>（" + (near.expire_days < 0 ? "已过期 " + (-near.expire_days) + " 天" : "剩 " + near.expire_days + " 天") + "）</span>" : "");
+  document.getElementById("grid").innerHTML = servers.map(function (s) {
+    const memPct = s.mem_total ? s.mem_used / s.mem_total * 100 : 0;
+    const diskPct = s.disk_total ? s.disk_used / s.disk_total * 100 : 0;
+    const modeName = { tx: "仅出站 (Tx)", rx: "仅入站 (Rx)", both: "双向", max: "双向取大" }[s.monthly.mode] || s.monthly.mode;
+    const tags = s.tags.map(t => '<span class="tag">' + t + '</span>').join("");
+    const pills = (s.pings || []).map(function (p) {
+      if (p.ms === null || p.ms === undefined) return '<span class="pill none">' + p.label + ' 超时</span>';
+      const cls = p.ms < 150 ? "good" : (p.ms < 280 ? "mid" : "bad");
+      return '<span class="pill ' + cls + '">' + p.label + ' ' + Math.round(p.ms) + 'ms</span>';
+    }).join("");
+    const hasLoss = (s.pings || []).some(function (p) { return p.loss !== null && p.loss !== undefined; });
+    const lossRow = (s.pings || []).map(function (p) {
+      if (p.loss === null || p.loss === undefined) return '<span class="lpill none">' + p.label + ' —</span>';
+      const cls = p.loss <= 0 ? "ok" : (p.loss <= 5 ? "mid" : "bad");
+      return '<span class="lpill ' + cls + '">' + p.label + ' ' + Math.round(p.loss) + '%</span>';
+    }).join("");
+    const tcpCls = (s.tcp_retrans === null || s.tcp_retrans === undefined) ? "none" : (s.tcp_retrans < 1 ? "ok" : (s.tcp_retrans <= 3 ? "mid" : "bad"));
+    const tcpTxt = (s.tcp_retrans === null || s.tcp_retrans === undefined) ? "—" : Number(s.tcp_retrans).toFixed(1) + "%";
+    const tcpRow = '<span class="lpill ' + tcpCls + '">' + tcpTxt + '</span>';
+    const blocks = (s.sla_blocks || []).map(b => '<i class="' + (b === null ? "na" : (b ? "" : "down")) + '"></i>').join("");
+    let expTag = "";
+    if (s.expire_days === null || s.expire_days === undefined) expTag = '<span class="tag">∞ 无限期</span>';
+    else if (s.expire_days < 0) expTag = '<span class="tag bad">已过期 ' + (-s.expire_days) + ' 天</span>';
+    else if (s.expire_days <= 7) expTag = '<span class="tag warn">剩 ' + s.expire_days + ' 天到期</span>';
+    else expTag = '<span class="tag">剩 ' + s.expire_days + ' 天到期</span>';
+    const flagHtml = s.flag ? s.flag : (s.country && /^[a-z]{2}$/.test(s.country) ? "<img class=flagimg src=https://flagcdn.com/w80/" + s.country + ".png alt=" + s.country.toUpperCase() + ">" : "🖥️");
+    return '<div class="card" data-id="' + s.id + '">' +
+      '<div class="head"><span class="flag">' + flagHtml + '</span><span class="dot' + (s.online ? "" : " off") + '"></span>' +
+      '<span class="name">' + s.name + '</span><span class="uptime">⏱ ' + fmtUptime(s.uptime_sec) + '</span><span class="grip">⋮⋮</span></div>' +
+      (s.os ? '<div class="osline"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><rect x=\"5\" y=\"4\" width=\"14\" height=\"11\" rx=\"1.5\" fill=\"#333e4d\"/><rect x=\"6.8\" y=\"5.8\" width=\"10.4\" height=\"7.4\" fill=\"#a8c8e8\"/><rect x=\"3\" y=\"16.5\" width=\"18\" height=\"2.6\" rx=\"1.3\" fill=\"#7a8794\"/><rect x=\"10.4\" y=\"17.1\" width=\"3.2\" height=\"1.4\" rx=\"0.7\" fill=\"#5b6672\"/></svg>' + s.os + '</div>' : "") +
+      ((tags || expTag) ? '<div class="tags">' + tags + expTag + '</div>' : "") +
+      '<div class="row"><div class="lab"><span><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><g fill=\"#cea83c\"><rect x=\"5.9\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"5.9\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"0\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/></g><rect x=\"3.8\" y=\"3.8\" width=\"16.4\" height=\"16.4\" rx=\"2\" fill=\"#333e4d\"/><rect x=\"5.4\" y=\"5.4\" width=\"13.2\" height=\"1.8\" fill=\"#606f84\"/><rect x=\"7.8\" y=\"7.8\" width=\"8.4\" height=\"8.4\" fill=\"#70829a\"/><rect x=\"10\" y=\"10\" width=\"4\" height=\"4\" fill=\"#26313f\"/></svg>CPU (' + s.cores + 'C) ' + (s.cpu_model || "") + '</span><b>' + Number(s.cpu_pct).toFixed(1) + '%</b></div>' +
+      '<div class="bar"><i class="' + barClass(s.cpu_pct) + '" style="width:' + Math.min(100, s.cpu_pct) + '%"></i></div></div>' +
+      '<div class="row"><div class="lab"><span><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 15\" style=\"vertical-align:-2px;margin-right:4px\"><rect x=\"0\" y=\"0\" width=\"24\" height=\"11\" rx=\"1.5\" fill=\"#228b4c\"/><rect x=\"1.5\" y=\"1.5\" width=\"21\" height=\"1.6\" fill=\"#40aa64\"/><g fill=\"#212b37\"><rect x=\"2.2\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/><rect x=\"9.3\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/><rect x=\"16.4\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/></g><g fill=\"#4a5868\"><rect x=\"2.2\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/><rect x=\"9.3\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/><rect x=\"16.4\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/></g><g fill=\"#e3b341\"><rect x=\"2.1\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"6.7\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"15.9\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"20.4\" y=\"11\" width=\"2.2\" height=\"3.6\"/></g></svg>内存 ' + fmtBytes(s.mem_used) + '/' + fmtBytes(s.mem_total) + '</span><b>' + memPct.toFixed(1) + '%</b></div>' +
+      '<div class="bar"><i class="' + barClass(memPct) + '" style="width:' + memPct + '%"></i></div></div>' +
+      '<div class="row"><div class="lab"><span>💽 磁盘 ' + fmtBytes(s.disk_used) + '/' + fmtBytes(s.disk_total) + '</span><b>' + diskPct.toFixed(1) + '%</b></div>' +
+      '<div class="bar"><i class="' + barClass(diskPct) + '" style="width:' + diskPct + '%"></i></div></div>' +
+      '<div class="spark">' + sparkSVG(s.spark) + '</div>' +
+      '<div class="net"><span>↓ <b>' + fmtSpeed(s.rx_speed) + '</b></span><span>↑ <b>' + fmtSpeed(s.tx_speed) + '</b></span>' +
+      (s.ip ? '<span>IP <b>' + s.ip + '</b></span>' : "") +
+      '<span style="margin-left:auto">Load <b>' + Number(s.load1).toFixed(2) + '</b> · TCP <b>' + s.tcp + '</b></span></div>' +
+      '<div class="month"><span>月流量（' + modeName + '）</span><span><b>' + fmtBytes(s.monthly.used) + ' / ' + fmtBytes(s.monthly.quota) + ' (' + s.monthly.pct.toFixed(1) + '%)</b> · ' + s.monthly.days_left + ' 天后重置</span></div>' +
+      throttleBar(s) +
+      (pills ? '<div class="pings"><span class="lab">延迟</span>' + pills + '</div>' : "") +
+      (hasLoss ? '<div class="lossrow"><span class="lab">丢包</span>' + lossRow + '</div>' : "") +
+      '<div class="lossrow"><span class="lab">TCP 重传</span>' + tcpRow + '</div>' +
+      '<div class="sla"><span class="lab">SLA (24h)</span><div class="blocks">' + blocks + '</div><span class="pct">' + s.sla_pct.toFixed(2) + '%</span></div>' +
+      (s.online ? "" : '<div class="off-note">⚠ 已离线或尚未上报</div>') +
+      '</div>';
+  }).join("");
+}
+function renderEvents(list) {
+  const box = document.getElementById("events");
+  if (!list || !list.length) { box.innerHTML = '<div class="ev">暂无事件</div>'; return; }
+  box.innerHTML = list.map(function (e) {
+    const t = new Date(e.ts * 1000).toLocaleString("zh-CN", { hour12: false });
+    return '<div class="ev"><span class="et">' + t + '</span>' + e.text + '</div>';
+  }).join("");
+}
+function renderPairing(list) {
+  const bar = document.getElementById("pairbar");
+  if (!list || !list.length) { bar.style.display = "none"; bar.innerHTML = ""; return; }
+  bar.style.display = "block";
+  bar.innerHTML = "⏳ 有 <b>" + list.length + "</b> 台 Agent 在等绑定：" + list.map(x => x.hostname + "（" + x.ip + "）").join("、") + " —— 去面板机运行 setup.sh，在「服务器管理 → 待绑定的 Agent」里批准";
+}
+function tick() {
+  if (editMode) return;
+  fetch("/api/state").then(r => r.json()).then(render).catch(function () {});
+  fetch("/api/events").then(r => r.json()).then(renderEvents).catch(function () {});
+  fetch("/api/pairing").then(r => r.json()).then(renderPairing).catch(function () {});
+}
+var editMode = false;
+var dragEl = null, dragMoved = false, dragX0 = 0, dragDx = 0, dragY0 = 0, dragDy = 0, ph = null;
+var longTimer = null, pendingCard = null, pendingX = 0, pendingY = 0, pendingPid = null;
+function setEdit(on) {
+  editMode = on;
+  document.body.classList.toggle("editing", on);
+  var b = document.getElementById("sortBtn");
+  b.textContent = on ? "完成" : "排序";
+  b.classList.toggle("done", on);
+  if (!on) tick();
+}
+document.getElementById("sortBtn").addEventListener("click", function () { setEdit(!editMode); });
+function saveOrder() {
+  var ids = Array.prototype.map.call(document.querySelectorAll("#grid .card"), function (c) { return c.getAttribute("data-id"); });
+  fetch("/api/order", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ order: ids }) }).catch(function () {});
+}
+function startDrag(c, x, y, pid) {
+  dragEl = c; dragX0 = x; dragDx = 0; dragY0 = y; dragDy = 0; dragMoved = false;
+  var r = c.getBoundingClientRect();
+  var g = gridEl.getBoundingClientRect();
+  ph = document.createElement("div");
+  ph.className = "drop-ph";
+  ph.style.height = r.height + "px";
+  gridEl.insertBefore(ph, c);
+  c.style.position = "absolute";
+  c.style.left = (r.left - g.left) + "px";
+  c.style.top = (r.top - g.top) + "px";
+  c.style.width = r.width + "px";
+  c.style.margin = "0";
+  c.classList.add("dragging");
+  document.body.classList.add("dragging");
+  if (pid !== null && pid !== undefined) { try { c.setPointerCapture(pid); } catch (e) {} }
+}
+function nextInFlow(el) {
+  var n = el ? el.nextSibling : null;
+  while (n === dragEl || n === ph) n = n.nextSibling;
+  return n;
+}
+function dropTarget(x, y) {
+  var kids = gridEl.children, best = null, bestD = Infinity;
+  for (var i = 0; i < kids.length; i++) {
+    var k = kids[i];
+    if (k === dragEl || k === ph) continue;
+    var r = k.getBoundingClientRect();
+    var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    var d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+    if (d < bestD) { bestD = d; best = k; }
+  }
+  if (!best) return null;
+  var r = best.getBoundingClientRect();
+  var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  var after;
+  if (y < r.top) after = false;
+  else if (y > r.top + r.height) after = true;
+  else {
+    var multi = false;
+    for (var i = 0; i < kids.length; i++) {
+      var k2 = kids[i];
+      if (k2 === dragEl || k2 === ph || k2 === best) continue;
+      var r2 = k2.getBoundingClientRect();
+      if (Math.abs(r2.top - r.top) < 10) { multi = true; break; }
+    }
+    if (multi) after = (x > cx);
+    else after = (y > cy);
+  }
+  if (!after) return best;
+  return nextInFlow(best);
+}
+function movePlaceholder(x, y) {
+  if (!ph) return;
+  var target = dropTarget(x, y);
+  if (nextInFlow(ph) === target) return;
+  var cards = gridEl.querySelectorAll(".card:not(.dragging)");
+  var pos = {};
+  for (var i = 0; i < cards.length; i++) {
+    var rr = cards[i].getBoundingClientRect();
+    pos[cards[i].getAttribute("data-id")] = [rr.left, rr.top];
+  }
+  if (target) gridEl.insertBefore(ph, target); else gridEl.appendChild(ph);
+  for (var i = 0; i < cards.length; i++) {
+    var c = cards[i];
+    var rr = c.getBoundingClientRect();
+    var dx = pos[c.getAttribute("data-id")][0] - rr.left;
+    var dy = pos[c.getAttribute("data-id")][1] - rr.top;
+    if (dx || dy) {
+      c.style.transition = "none";
+      c.style.transform = "translate(" + dx + "px," + dy + "px)";
+      (function (el) {
+        requestAnimationFrame(function () {
+          el.style.transition = "transform .2s ease";
+          el.style.transform = "";
+          setTimeout(function () { el.style.transition = ""; }, 220);
+        });
+      })(c);
+    }
+  }
+}
+var gridEl = document.getElementById("grid");
+gridEl.addEventListener("pointerdown", function (e) {
+  var c = e.target.closest(".card");
+  if (!c) return;
+  if (!editMode) {
+    pendingCard = c; pendingX = e.clientX; pendingY = e.clientY; pendingPid = e.pointerId;
+    longTimer = setTimeout(function () {
+      longTimer = null;
+      setEdit(true);
+      startDrag(pendingCard, pendingX, pendingY, pendingPid);
+    }, 550);
+    return;
+  }
+  e.preventDefault();
+  startDrag(c, e.clientX, e.clientY, e.pointerId);
+});
+gridEl.addEventListener("pointermove", function (e) {
+  if (longTimer && (Math.abs(e.clientY - pendingY) > 10 || Math.abs(e.clientX - pendingX) > 10)) { clearTimeout(longTimer); longTimer = null; }
+  if (!dragEl) return;
+  dragDx = e.clientX - dragX0;
+  dragDy = e.clientY - dragY0;
+  if (Math.abs(dragDx) > 6 || Math.abs(dragDy) > 6) dragMoved = true;
+  dragEl.style.transform = "translate3d(" + dragDx + "px," + dragDy + "px,0) scale(1.03)";
+  movePlaceholder(e.clientX, e.clientY);
+});
+function endDrag(save) {
+  if (longTimer) { clearTimeout(longTimer); longTimer = null; }
+  if (!dragEl) return;
+  var c = dragEl;
+  var moved = dragMoved;
+  if (!moved || !ph) {
+    if (ph) { gridEl.insertBefore(c, ph); ph.remove(); ph = null; }
+    c.style.position = ""; c.style.left = ""; c.style.top = ""; c.style.width = ""; c.style.margin = "";
+    c.style.transform = "";
+    c.classList.remove("dragging");
+    document.body.classList.remove("dragging");
+    dragEl = null; dragMoved = false;
+    return;
+  }
+  var vis = c.getBoundingClientRect();
+  gridEl.insertBefore(c, ph);
+  ph.remove(); ph = null;
+  c.style.position = ""; c.style.left = ""; c.style.top = ""; c.style.width = ""; c.style.margin = "";
+  var nat = c.getBoundingClientRect();
+  var dx = vis.left - nat.left, dy = vis.top - nat.top;
+  c.style.transition = "none";
+  c.style.transform = "translate3d(" + dx + "px," + dy + "px,0) scale(1.03)";
+  document.body.classList.remove("dragging");
+  void c.offsetHeight;
+  c.style.transition = "transform .2s ease";
+  c.style.transform = "";
+  dragEl = null; dragMoved = false;
+  setTimeout(function () {
+    c.style.transition = "";
+    c.classList.remove("dragging");
+  }, 220);
+  if (save && moved) saveOrder();
+}
+gridEl.addEventListener("pointerup", function () { endDrag(true); });
+gridEl.addEventListener("pointercancel", function () { endDrag(false); });
+tick();
+setInterval(tick, 5000);
+</script>
+</body>
+</html>
+"""
+
+
+ICON_PNG = base64.b64decode(
+    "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"
+)
+
+
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__SITE_TITLE__</title>
+<meta name="apple-mobile-web-app-title" content="__SITE_TITLE__">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<style>
+body{font-family:-apple-system,system-ui,sans-serif;background:#eef1f4;margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh}
+.card{background:#fff;border-radius:14px;padding:28px 24px;width:min(320px,86vw);box-shadow:0 4px 24px rgba(0,0,0,.08)}
+h1{font-size:19px;margin:0 0 14px;text-align:center}
+label{display:block;font-size:13px;color:#666;margin:12px 0 6px}
+input{width:100%;box-sizing:border-box;padding:11px;border:1px solid #d5dae0;border-radius:9px;font-size:16px}
+button{width:100%;margin-top:20px;padding:12px;border:0;border-radius:9px;background:#2563eb;color:#fff;font-size:16px}
+.err{color:#d33;font-size:13px;min-height:18px;text-align:center}
+.tip{color:#999;font-size:12px;text-align:center;margin-top:14px}
+@media (prefers-color-scheme: dark){body{background:#000}.card{background:#1c1c1e;box-shadow:none}h1{color:#fff}label{color:#aeaeb2}input{background:#2c2c2e;border-color:#38383a;color:#fff}.err{color:#ff8a80}.tip{color:#8e8e93}}
+</style>
+</head>
+<body>
+<form class="card" method="post" action="/login">
+<h1>Corg Panel 登录</h1>
+<div class="err">__LOGIN_ERROR__</div>
+<label>用户名</label>
+<input name="username" autocomplete="username" autocapitalize="off" required>
+<label>密码</label>
+<input name="password" type="password" autocomplete="current-password" required>
+<button type="submit">登录</button>
+<div class="tip">登录一次，90 天内免输</div>
+</form>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    cfg = None
+
+    def log_message(self, *args):
+        pass
+
+    def _session_token(self, user, expiry):
+        key = hashlib.sha256(("corg-session:" + str(self.cfg.get("dashboard_password", ""))).encode("utf-8")).digest()
+        sig = hmac.new(key, ("%s:%d" % (user, expiry)).encode("utf-8"), hashlib.sha256).hexdigest()
+        return "%d.%s" % (expiry, sig)
+
+    def _session_ok(self):
+        raw = self.headers.get("Cookie", "")
+        token = ""
+        for part in raw.split(";"):
+            part = part.strip()
+            if part.startswith("corg_session="):
+                token = part[len("corg_session="):]
+                break
+        if not token or "." not in token:
+            return False
+        try:
+            expiry = int(token.split(".", 1)[0])
+        except Exception:
+            return False
+        if expiry <= int(time.time()):
+            return False
+        user = self.cfg.get("dashboard_user", "admin")
+        return secrets.compare_digest(token, self._session_token(user, expiry))
+
+    def _login_page(self, error=""):
+        title = str(self.cfg.get("site_title") or "Boss j的服务器")
+        title = title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+        body = LOGIN_HTML.replace("__SITE_TITLE__", title).replace("__LOGIN_ERROR__", error).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_login(self):
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            form = {}
+        user = (form.get("username") or [""])[0]
+        pwd = (form.get("password") or [""])[0]
+        ok = user == self.cfg.get("dashboard_user", "admin") and secrets.compare_digest(pwd, self.cfg.get("dashboard_password", ""))
+        if not ok:
+            self._note_login_fail()
+            return self._login_page("用户名或密码不对，请重试")
+        expiry = int(time.time()) + 90 * 24 * 3600
+        token = self._session_token(user, expiry)
+        self.send_response(302)
+        self.send_header("Location", "/")
+        self.send_header("Set-Cookie", "corg_session=%s; Max-Age=%d; Path=/; HttpOnly; Secure; SameSite=Lax" % (token, 90 * 24 * 3600))
+        self.end_headers()
+
+    def _auth_ok(self):
+        if self._session_ok():
+            return True
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Basic "):
+            return False
+        try:
+            user, _, pwd = base64.b64decode(auth[6:]).decode("utf-8").partition(":")
+        except Exception:
+            return False
+        ok = user == self.cfg.get("dashboard_user", "admin") and secrets.compare_digest(pwd, self.cfg.get("dashboard_password", ""))
+        if not ok:
+            self._note_login_fail()
+        return ok
+
+    def _note_login_fail(self):
+        try:
+            ip = self.client_address[0] if self.client_address else "?"
+            now = int(time.time())
+            fails = [t for t in LOGIN_FAILS.get(ip, []) if now - t < 600]
+            fails.append(now)
+            LOGIN_FAILS[ip] = fails
+            if len(fails) >= 5 and now - LOGIN_ALERTED.get(ip, 0) > 3600:
+                LOGIN_ALERTED[ip] = now
+                msg = "🔐 登录告警：有人从 %s 连续 %d 次输错面板密码（10 分钟内），请留意" % (ip, len(fails))
+                if self.cfg.get("alerts", {}).get("enabled", True):
+                    notify(self.cfg, msg)
+                db_add_event("", "login", msg)
+        except Exception:
+            pass
+
+    def _need_auth(self):
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="Corg Panel"')
+        self.end_headers()
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        maybe_reload_config(self.cfg)
+        if path == "/login":
+            if self._session_ok():
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.end_headers()
+                return
+            return self._login_page()
+        if path == "/apple-touch-icon.png":
+            body = ICON_PNG
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/state":
+            if not self._auth_ok():
+                return self._need_auth()
+            now = int(time.time())
+            data = [server_view(s, now) for s in self.cfg.get("servers", [])]
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/events":
+            if not self._auth_ok():
+                return self._need_auth()
+            conn = db()
+            rows = conn.execute("SELECT ts, server_id, kind, text FROM events ORDER BY ts DESC LIMIT 30").fetchall()
+            conn.close()
+            data = [{"ts": r[0], "server_id": r[1], "kind": r[2], "text": r[3]} for r in rows]
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/pairing":
+            if not self._auth_ok():
+                return self._need_auth()
+            conn = db()
+            rows = conn.execute("SELECT agent_id, hostname, ip, last_ts FROM pairing ORDER BY first_ts").fetchall()
+            conn.close()
+            data = [{"agent_id": r[0], "hostname": r[1], "ip": r[2], "last_ts": r[3]} for r in rows]
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/dl/agent.sh":
+            # agent 自更新用的下载口：凭 agent token 取，不用面板登录。文件本身不含任何密钥。
+            token = self.headers.get("X-Agent-Token", "")
+            ok = False
+            if token:
+                for s in self.cfg.get("servers", []):
+                    if secrets.compare_digest(str(s.get("token", "")), token):
+                        ok = True
+                        break
+            if not ok:
+                self.send_response(403)
+                self.end_headers()
+                return
+            try:
+                with open(AGENT_DL_PATH, "rb") as f:
+                    body = f.read()
+            except OSError:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/":
+            if not self._auth_ok():
+                self.send_response(302)
+                self.send_header("Location", "/login")
+                self.end_headers()
+                return
+            title = str(self.cfg.get("site_title") or "Boss j的服务器")
+            title = title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+            bg = str(self.cfg.get("bg_color") or "")
+            if not valid_color(bg):
+                bg = "#eef1f4"
+            page = DASHBOARD_HTML.replace("__SITE_TITLE__", title).replace("__BG_COLOR__", bg)
+            body = page.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def _send_json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_pair(self):
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            return self._send_json({"status": "error"}, 400)
+        agent_id = str(payload.get("agent_id") or "").strip()
+        hostname = str(payload.get("hostname") or "").strip()[:64]
+        valid = 8 <= len(agent_id) <= 64 and all(c.isalnum() or c in "-_" for c in agent_id)
+        if not valid:
+            return self._send_json({"status": "error"}, 400)
+        now = int(time.time())
+        ip = self.client_address[0] if self.client_address else ""
+        conn = db()
+        row = conn.execute("SELECT server_id FROM bindings WHERE agent_id=?", (agent_id,)).fetchone()
+        if row:
+            srv = None
+            for s in self.cfg.get("servers", []):
+                if s.get("id") == row[0]:
+                    srv = s
+                    break
+            if srv is not None:
+                conn.close()
+                return self._send_json({"status": "bound", "server_id": srv["id"], "token": srv.get("token", "")})
+            conn.execute("DELETE FROM bindings WHERE agent_id=?", (agent_id,))
+            conn.commit()
+        cnt = conn.execute("SELECT COUNT(*) FROM pairing").fetchone()[0]
+        old = conn.execute("SELECT first_ts FROM pairing WHERE agent_id=?", (agent_id,)).fetchone()
+        if old is None and cnt >= 50:
+            conn.execute("DELETE FROM pairing WHERE agent_id IN (SELECT agent_id FROM pairing ORDER BY last_ts LIMIT 1)")
+        conn.execute(
+            "INSERT INTO pairing VALUES (?,?,?,?,?) ON CONFLICT(agent_id) DO UPDATE SET hostname=excluded.hostname, ip=excluded.ip, last_ts=excluded.last_ts",
+            (agent_id, hostname, ip, now, now))
+        conn.commit()
+        conn.close()
+        return self._send_json({"status": "pending"})
+
+    def _handle_github_webhook(self):
+        """GitHub push webhook：只验签名、不直接改文件。验签通过就 detached 启动 updater.sh 去拉取；
+        面板本身不向任何服务器下发命令，agent 是下次上报时自己看到新版才去拉。"""
+        secret = str(self.cfg.get("webhook_secret") or "")
+        if not secret:
+            self.send_response(403)
+            self.end_headers()
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(length)
+        except Exception:
+            self.send_response(400)
+            self.end_headers()
+            return
+        sig = self.headers.get("X-Hub-Signature-256", "")
+        expect = "sha256=" + hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expect):
+            self.send_response(403)
+            self.end_headers()
+            return
+        if self.headers.get("X-GitHub-Event", "") != "push":
+            return self._send_json({"status": "ignored"})
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            self.send_response(400)
+            self.end_headers()
+            return
+        repo = str((data.get("repository") or {}).get("full_name") or "")
+        want_repo = str(self.cfg.get("github_repo") or "caoj8898-tech/corg-panel")
+        if repo and repo != want_repo:
+            return self._send_json({"status": "ignored"})
+        commit = str(data.get("after") or "")
+        try:
+            db_add_event("", "update", "📦 仓库有新推送（%s），开始自动同步…" % (commit[:7] if commit else "?"))
+        except Exception:
+            pass
+        try:
+            subprocess.Popen(["bash", UPDATER_PATH, commit], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+        return self._send_json({"status": "ok"})
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        maybe_reload_config(self.cfg)
+        if path == "/login":
+            return self._handle_login()
+        if path == "/api/pair":
+            return self._handle_pair()
+        if path == "/api/order":
+            if not self._auth_ok():
+                return self._need_auth()
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                order = [str(x) for x in payload.get("order", [])]
+            except Exception:
+                return self._send_json({"status": "error"}, 400)
+            servers = self.cfg.get("servers", [])
+            by_id = {s.get("id"): s for s in servers}
+            if set(order) != set(by_id.keys()) or len(order) != len(by_id):
+                return self._send_json({"status": "error"}, 400)
+            self.cfg["servers"] = [by_id[i] for i in order]
+            try:
+                save_config(self.cfg)
+            except Exception:
+                return self._send_json({"status": "error"}, 500)
+            return self._send_json({"status": "ok"})
+        if path == "/api/unthrottle":
+            if not self._auth_ok():
+                return self._need_auth()
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                server_id = str(payload.get("server_id") or "").strip()
+            except Exception:
+                return self._send_json({"status": "error"}, 400)
+            srv = None
+            for s in self.cfg.get("servers", []):
+                if s.get("id") == server_id:
+                    srv = s
+                    break
+            if srv is None:
+                return self._send_json({"status": "error"}, 400)
+            now = int(time.time())
+            nr = next_reset(datetime.fromtimestamp(now), int(srv.get("reset_day", 1) or 1))
+            srv["throttle_cleared_until"] = int(nr.timestamp())
+            try:
+                save_config(self.cfg)
+            except Exception:
+                return self._send_json({"status": "error"}, 500)
+            db_add_event(server_id, "throttle", "🔓 手动解除了 %s 的限速/断流（到 %s 号重置前不再执行）" % (srv.get("name", server_id), nr.strftime("%m-%d")))
+            return self._send_json({"status": "ok"})
+        if path == "/api/webhook/github":
+            return self._handle_github_webhook()
+        if path != "/api/report":
+            self.send_response(404)
+            self.end_headers()
+            return
+        token = self.headers.get("X-Token", "")
+        srv = None
+        for s in self.cfg.get("servers", []):
+            if secrets.compare_digest(str(s.get("token", "")), token):
+                srv = s
+                break
+        if srv is None:
+            self.send_response(403)
+            self.end_headers()
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self.send_response(400)
+            self.end_headers()
+            return
+        cc = str(payload.get("country") or "").strip().lower()
+        if len(cc) == 2 and cc.isalpha() and not srv.get("country"):
+            srv["country"] = cc
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
+        handle_report(srv, payload, self.cfg)
+        ins = throttle_instruction(srv, int(time.time()))
+        lv = latest_versions()
+        upd = {}
+        if lv.get("agent_sha"):
+            upd = {"agent_sha": lv["agent_sha"], "agent_url": "/dl/agent.sh"}
+        body = json.dumps({"ok": True, "throttle": ins, "update": upd}, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def add_server(server_id, name, country="", quota_gb="0", net_mode="tx", reset_day="1", expire_date=""):
+    if (not server_id) or any(not (ch.isascii() and ch.isalnum()) and ch not in "-_" for ch in server_id):
+        print("服务器 ID 只能用英文字母、数字、- 和 _（不能有空格或中文），如 oracle、dedirock-la")
+        return
+    cc = (country or "").strip().lower()
+    if not (len(cc) == 2 and cc.isalpha()):
+        cc = ""
+    exp = (expire_date or "").strip()
+    if exp:
+        try:
+            datetime.strptime(exp, "%Y-%m-%d")
+        except ValueError:
+            exp = ""
+    try:
+        q = float(quota_gb)
+        if q == int(q):
+            q = int(q)
+    except (TypeError, ValueError):
+        q = 0
+    mode = (net_mode or "tx").strip().lower()
+    if mode not in ("tx", "rx", "both", "max"):
+        mode = "tx"
+    try:
+        rd = int(reset_day)
+    except (TypeError, ValueError):
+        rd = 1
+    if rd < 1 or rd > 28:
+        rd = 1
+    cfg = load_config() if os.path.exists(CONFIG_PATH) else {
+        "port": 25800,
+        "dashboard_user": "admin",
+        "dashboard_password": secrets.token_urlsafe(12),
+        "servers": [],
+    }
+    token = secrets.token_urlsafe(24)
+    cfg.setdefault("servers", []).append({
+        "id": server_id, "name": name, "token": token,
+        "flag": "", "country": cc, "tags": [], "quota_gb": q, "reset_day": rd, "net_mode": mode,
+        "expire_date": exp, "last_ip": "",
+    })
+    save_config(cfg)
+    mode_cn = {"tx": "仅出站", "both": "双向", "rx": "仅入站", "max": "双向取大"}.get(mode, mode)
+    print("已添加服务器:", server_id, name)
+    print("该服务器的 Agent Token:", token)
+    print("流量设置: 上限 %s GB | 计费 %s | 每月 %s 号重置%s" % (q, mode_cn, rd, (" | 到期 " + exp) if exp else ""))
+    print("面板登录: 用户", cfg.get("dashboard_user", "admin"), "密码", cfg.get("dashboard_password"))
+
+
+def list_servers():
+    cfg = load_config()
+    servers = cfg.get("servers", [])
+    if not servers:
+        print("还没有任何服务器。")
+        return
+    for s in servers:
+        extra = ""
+        if (s.get("expire_date") or "").strip():
+            extra += " | 到期 " + s["expire_date"]
+        print("%s | %s | 上限 %s GB | 计费 %s | 每月%s号重置%s" % (
+            s.get("id"), s.get("name"), s.get("quota_gb", 0),
+            s.get("net_mode", "tx"), s.get("reset_day", 1), extra))
+
+
+def set_quota(server_id, gb, mode):
+    mode = (mode or "").strip().lower()
+    if mode not in ("tx", "rx", "both", "max"):
+        print("计费方式不对：只能是 tx（仅出站）/ both（双向）/ rx（仅入站）/ max（双向取大）")
+        return
+    try:
+        gb_val = float(gb)
+    except (TypeError, ValueError):
+        print("流量数值不对：", gb)
+        return
+    if gb_val == int(gb_val):
+        gb_val = int(gb_val)
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            s["quota_gb"] = gb_val
+            s["net_mode"] = mode
+            save_config(cfg)
+            print("已设置：%s 上限 %s GB，计费 %s（只改了这一台，其他服务器不受影响）" % (server_id, gb_val, mode))
+            return
+    print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+    list_servers()
+
+
+def set_reset(server_id, day):
+    try:
+        day_val = int(day)
+    except (TypeError, ValueError):
+        print("重置日不对，要填 1 到 28 的数字：", day)
+        return
+    if day_val < 1 or day_val > 28:
+        print("重置日要在 1 到 28 之间（避开月底大小月问题）")
+        return
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            s["reset_day"] = day_val
+            save_config(cfg)
+            print("已设置：%s 每月 %s 号重置流量（只改了这一台）" % (server_id, day_val))
+            return
+    print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+    list_servers()
+
+
+def set_throttle(server_id, field, value):
+    field = (field or "").strip()
+    value = (value or "").strip()
+    cfg = load_config()
+    srv = None
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            srv = s
+            break
+    if srv is None:
+        print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+        list_servers()
+        return
+    th = srv.setdefault("throttle", {"enabled": False, "pct": 80, "mbps": 5})
+    co = srv.setdefault("cutoff", {"enabled": False, "pct": 95})
+    if field == "enabled":
+        th["enabled"] = value.lower() in ("on", "1", "yes", "y", "true", "启用")
+        print("已设置：%s 限速%s" % (server_id, "启用" if th["enabled"] else "关闭"))
+    elif field == "pct":
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            print("触发百分比不对，要填 1 到 99 的数字：", value)
+            return
+        if v < 1 or v > 99:
+            print("触发百分比要在 1 到 99 之间：", value)
+            return
+        th["pct"] = v
+        print("已设置：%s 限速触发百分比 %s%%" % (server_id, v))
+    elif field == "mbps":
+        try:
+            v = int(float(value))
+        except (TypeError, ValueError):
+            print("限速值不对，要填 1 到 1000 的整数（Mbps）：", value)
+            return
+        if v < 1 or v > 1000:
+            print("限速值要在 1 到 1000 Mbps 之间：", value)
+            return
+        th["mbps"] = v
+        print("已设置：%s 限速值 %s Mbps" % (server_id, v))
+    elif field == "cutoff_enabled":
+        co["enabled"] = value.lower() in ("on", "1", "yes", "y", "true", "启用")
+        print("已设置：%s 断流%s" % (server_id, "启用" if co["enabled"] else "关闭"))
+    elif field == "cutoff_pct":
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            print("断流百分比不对，要填 1 到 99 的数字：", value)
+            return
+        if v < 1 or v > 99:
+            print("断流百分比要在 1 到 99 之间：", value)
+            return
+        co["pct"] = v
+        print("已设置：%s 断流触发百分比 %s%%" % (server_id, v))
+    else:
+        print("字段不对：enabled / pct / mbps / cutoff_enabled / cutoff_pct")
+        return
+    save_config(cfg)
+
+
+def unthrottle_cmd(server_id):
+    cfg = load_config()
+    srv = None
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            srv = s
+            break
+    if srv is None:
+        print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+        list_servers()
+        return
+    now = int(time.time())
+    nr = next_reset(datetime.fromtimestamp(now), int(srv.get("reset_day", 1) or 1))
+    srv["throttle_cleared_until"] = int(nr.timestamp())
+    save_config(cfg)
+    print("已解除：%s 的限速/断流到 %s 号重置前不再执行" % (server_id, nr.strftime("%m-%d")))
+
+
+def throttle_status(server_id=""):
+    cfg = load_config()
+    now = int(time.time())
+    servers = cfg.get("servers", [])
+    if server_id:
+        servers = [s for s in servers if s.get("id") == server_id]
+    if not servers:
+        print("找不到 id 为 %s 的服务器" % server_id)
+        list_servers()
+        return
+    for srv in servers:
+        ins = throttle_instruction(srv, now)
+        th = srv.get("throttle") or {}
+        co = srv.get("cutoff") or {}
+        print("%s（%s）：限速%s（触发 %s%%，限 %s Mbps），断流%s（触发 %s%%）；本月已用 %s%%，当前状态：%s" % (
+            srv.get("name", srv["id"]), srv["id"],
+            "启用" if th.get("enabled") else "关闭", th.get("pct", 80), th.get("mbps", 5),
+            "启用" if co.get("enabled") else "关闭", co.get("pct", 95),
+            ins["pct"], {"none": "不限速", "limit": "限速中", "cutoff": "保底断流"}.get(ins["mode"], ins["mode"])))
+
+
+def set_name(server_id, name):
+    name = (name or "").strip()
+    if not name:
+        print("名称不能为空")
+        return
+    if len(name) > 40:
+        print("名称太长了（最多 40 个字）")
+        return
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            old = s.get("name", server_id)
+            s["name"] = name
+            save_config(cfg)
+            print("已改名：%s 从「%s」改成「%s」（只改了显示名字，id、Token、绑定都不动）" % (server_id, old, name))
+            return
+    print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+    list_servers()
+
+
+def valid_color(v):
+    if not v or not str(v).startswith("#"):
+        return False
+    h = str(v)[1:]
+    if len(h) not in (3, 6):
+        return False
+    return all(ch in "0123456789abcdefABCDEF" for ch in h)
+
+
+def appearance():
+    cfg = load_config()
+    print("左上角名称：%s" % (cfg.get("site_title") or "Boss j的服务器"))
+    print("背景颜色：%s" % (cfg.get("bg_color") or "#eef1f4（默认）"))
+
+
+def set_title(name):
+    name = (name or "").strip()
+    if not name:
+        print("名称不能为空")
+        return
+    if len(name) > 40:
+        print("名称太长了（最多 40 个字）")
+        return
+    cfg = load_config()
+    cfg["site_title"] = name
+    save_config(cfg)
+    print("已改名：左上角名称现在是「%s」，刷新浏览器就能看到" % name)
+
+
+def set_bg(color):
+    color = (color or "").strip().lower()
+    if not valid_color(color):
+        print("颜色格式不对，要用十六进制，如 #eef1f4")
+        return
+    cfg = load_config()
+    cfg["bg_color"] = color
+    save_config(cfg)
+    print("已设置背景颜色：%s，刷新浏览器就能看到" % color)
+
+
+def set_github_token(token):
+    token = (token or "").strip()
+    cfg = load_config()
+    if token:
+        cfg["github_token"] = token
+        save_config(cfg)
+        print("GitHub token 已保存（只读 token，只放在面板机上，agent 不用它）。")
+    else:
+        cfg.pop("github_token", None)
+        save_config(cfg)
+        print("GitHub token 已清除（仓库改公开后就不需要它了）。")
+
+
+def set_webhook_secret(secret):
+    secret = (secret or "").strip()
+    cfg = load_config()
+    if secret:
+        cfg["webhook_secret"] = secret
+        save_config(cfg)
+        print("Webhook 密钥已保存。去 GitHub 仓库 Settings → Webhooks 里填同一个密钥。")
+    else:
+        cfg.pop("webhook_secret", None)
+        save_config(cfg)
+        print("Webhook 密钥已清除（自动更新随之关闭）。")
+
+
+def set_github_repo(repo):
+    repo = (repo or "").strip()
+    if not repo or "/" not in repo:
+        print("仓库格式不对，要像这样：caoj8898-tech/corg-panel")
+        return
+    cfg = load_config()
+    cfg["github_repo"] = repo
+    save_config(cfg)
+    print("仓库已设为：%s" % repo)
+
+
+def github_status():
+    cfg = load_config()
+    print("仓库：%s（分支 %s）" % (cfg.get("github_repo") or "caoj8898-tech/corg-panel", cfg.get("github_branch") or "main"))
+    print("GitHub token：%s" % _mask(cfg.get("github_token")))
+    print("Webhook 密钥：%s" % _mask(cfg.get("webhook_secret")))
+    lv = latest_versions()
+    if lv:
+        print("最新版本：agent %s | panel %s | 提交 %s | %s" % (
+            (lv.get("agent_sha") or "")[:12], (lv.get("panel_sha") or "")[:12],
+            (lv.get("commit") or "")[:7],
+            datetime.fromtimestamp(lv.get("updated_ts", 0)).strftime("%Y-%m-%d %H:%M") if lv.get("updated_ts") else ""))
+    else:
+        print("最新版本：还没有同步过（等仓库推送一次 webhook，或手动跑 updater.sh）")
+    st = update_status()
+    if st:
+        print("最近一次同步：%s | %s | %s" % (
+            st.get("result", ""), st.get("commit", "")[:7],
+            datetime.fromtimestamp(st.get("ts", 0)).strftime("%Y-%m-%d %H:%M") if st.get("ts") else ""))
+        if st.get("error"):
+            print("  失败原因：%s" % st.get("error"))
+
+
+def login_info():
+    cfg = load_config()
+    print("当前登录名：%s" % (cfg.get("dashboard_user") or "admin"))
+    print("当前密码：%s" % _mask(cfg.get("dashboard_password")))
+
+
+def set_login(user, pwd):
+    cfg = load_config()
+    user = (user or "").strip()
+    if user == "-":
+        user = cfg.get("dashboard_user") or "admin"
+    if not user or " " in user or len(user) > 32:
+        print("登录名不对：不能为空、不能带空格、最多 32 个字符")
+        return
+    if not pwd or len(pwd) < 6:
+        print("密码太短：至少 6 位")
+        return
+    if len(pwd) > 64:
+        print("密码太长：最多 64 位")
+        return
+    cfg["dashboard_user"] = user
+    cfg["dashboard_password"] = pwd
+    save_config(cfg)
+    print("已修改面板登录：登录名「%s」，密码已更新（%s）。不用重启面板，浏览器会要求用新登录名和密码重新登录" % (user, _mask(pwd)))
+
+
+def _mask(v):
+    v = str(v or "")
+    if not v:
+        return "(未设置)"
+    if len(v) <= 6:
+        return "****"
+    return v[:3] + "****" + v[-3:]
+
+
+def alerts_status():
+    cfg = load_config()
+    a = cfg.get("alerts", {})
+    tg = a.get("telegram") or {}
+    print("提醒总开关：%s" % ("开" if a.get("enabled", True) else "关"))
+    print("Telegram: bot_token %s | chat_id %s" % (_mask(tg.get("bot_token")), tg.get("chat_id") or "(未设置)"))
+    print("微信（ServerChan）: SendKey %s" % _mask(a.get("serverchan_sendkey")))
+    print("Webhook: %s" % (a.get("webhook_url") or "(未设置)"))
+    print("触发条件：流量用到 %s 时各提醒一次；离线超过 %s 分钟提醒" % (
+        "/".join(str(x) + "%" for x in a.get("traffic_thresholds", [80, 90, 100])),
+        a.get("offline_minutes", 5)))
+
+
+def set_alert(args):
+    cfg = load_config()
+    a = cfg.setdefault("alerts", {})
+    kind = args[0] if args else ""
+    if kind == "telegram" and len(args) >= 3:
+        a["telegram"] = {"bot_token": args[1], "chat_id": args[2]}
+        a["enabled"] = True
+        save_config(cfg)
+        print("已设置 Telegram 推送，总开关已打开。可以发一条测试提醒验证。")
+    elif kind == "serverchan" and len(args) >= 2:
+        a["serverchan_sendkey"] = args[1]
+        a["enabled"] = True
+        save_config(cfg)
+        print("已设置微信（ServerChan）推送，总开关已打开。可以发一条测试提醒验证。")
+    elif kind == "webhook" and len(args) >= 2:
+        a["webhook_url"] = args[1]
+        a["enabled"] = True
+        save_config(cfg)
+        print("已设置 Webhook 推送，总开关已打开。")
+    elif kind == "off":
+        a["enabled"] = False
+        save_config(cfg)
+        print("提醒总开关已关闭（通道设置保留，随时可以再打开）。")
+    elif kind == "on":
+        a["enabled"] = True
+        save_config(cfg)
+        print("提醒总开关已打开。")
+    else:
+        print("用法: set-alert telegram <bot_token> <chat_id> | set-alert serverchan <SendKey> | set-alert webhook <URL> | set-alert off | set-alert on")
+
+
+def set_expire(server_id, date_str):
+    date_str = (date_str or "").strip()
+    if date_str and date_str != "clear":
+        try:
+            datetime.strptime(date_str, "%Y-%m-%d")
+        except ValueError:
+            print("日期格式不对，要像 2027-11-18 这样（年-月-日），或用 clear 清除")
+            return
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            s["expire_date"] = "" if date_str == "clear" else date_str
+            save_config(cfg)
+            print("已设置：%s 的到期日为 %s（只改了这一台）" % (server_id, s["expire_date"] or "（已清除）"))
+            return
+    print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+    list_servers()
+
+
+def set_country(server_id, cc):
+    cc = (cc or "").strip().lower()
+    if cc == "clear":
+        cc = ""
+    elif not (len(cc) == 2 and cc.isalpha()):
+        print("国家代码不对，要两个英文字母（如 us、cn、jp），或用 clear 清除")
+        return
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            s["country"] = cc
+            save_config(cfg)
+            print("已设置：%s 的国家代码为 %s（只改了这一台）" % (server_id, cc or "（已清除，恢复自动识别）"))
+            return
+    print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+    list_servers()
+
+
+def set_offset(server_id, gb_str):
+    try:
+        gb = float(gb_str)
+    except (TypeError, ValueError):
+        print("数字不对，填服务商控制台显示的本月已用 GB 数（如 85.84），填 0 清除")
+        return
+    if gb < 0:
+        print("不能填负数")
+        return
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            ps = period_start(datetime.fromtimestamp(time.time()), s.get("reset_day", 1))
+            s["used_offset"] = int(round(gb * (1024 ** 3)))
+            s["used_offset_period"] = ps.strftime("%Y-%m-%d")
+            save_config(cfg)
+            print("已设置：%s 本周期已用流量起点为 %s（只对当前周期有效，下个周期自动清零）" % (server_id, fmt_gb(s["used_offset"])))
+            return
+    print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+    list_servers()
+
+
+def set_reset(server_id, day_str):
+    try:
+        day = int(day_str)
+    except (TypeError, ValueError):
+        print("数字不对，填服务商每个月重置流量的日子（1-28）")
+        return
+    if day < 1 or day > 28:
+        print("只能填 1-28（2 月最短，避免月底对不上）")
+        return
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            s["reset_day"] = day
+            save_config(cfg)
+            print("已设置：%s 的流量每月 %d 号重置（和服务商周期对齐后，再用菜单 7 把已用流量补成控制台的数）" % (server_id, day))
+            return
+    print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+    list_servers()
+
+
+def pair_list():
+    conn = db()
+    rows = conn.execute("SELECT agent_id, hostname, ip, last_ts FROM pairing ORDER BY first_ts").fetchall()
+    conn.close()
+    if not rows:
+        print("（没有等待绑定的 Agent）")
+        return
+    for r in rows:
+        print("%s | %s | %s" % (r[0], r[1] or "?", r[2] or "?"))
+
+
+def pair_approve(agent_id, server_id):
+    cfg = load_config()
+    srv = None
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            srv = s
+            break
+    if srv is None:
+        print("找不到 id 为 %s 的服务器，先建档再绑定" % server_id)
+        return
+    conn = db()
+    row = conn.execute("SELECT hostname FROM pairing WHERE agent_id=?", (agent_id,)).fetchone()
+    if row is None:
+        conn.close()
+        print("没有这个待绑定 Agent（它可能还没连上面板，或已被处理）")
+        return
+    conn.execute("INSERT OR REPLACE INTO bindings VALUES (?,?)", (agent_id, server_id))
+    conn.execute("DELETE FROM pairing WHERE agent_id=?", (agent_id,))
+    conn.commit()
+    conn.close()
+    db_add_event(server_id, "pair", "✅ 已绑定 Agent：%s（主机名 %s）绑定到 %s" % (agent_id[:8], row[0] or "?", srv.get("name", server_id)))
+    print("已批准：Agent %s 绑定到 %s，它下一次联系面板（60 秒内）会自动领到 Token 开始上报" % (agent_id[:8], server_id))
+
+
+def pair_reject(agent_id):
+    conn = db()
+    conn.execute("DELETE FROM pairing WHERE agent_id=?", (agent_id,))
+    conn.commit()
+    conn.close()
+    print("已删除这条待绑定记录：%s" % agent_id[:12])
+
+
+def remove_server(server_id):
+    cfg = load_config()
+    servers = cfg.get("servers", [])
+    kept = [s for s in servers if s.get("id") != server_id]
+    if len(kept) == len(servers):
+        print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+        list_servers()
+        return
+    cfg["servers"] = kept
+    save_config(cfg)
+    try:
+        conn = db()
+        conn.execute("DELETE FROM reports WHERE server_id=?", (server_id,))
+        conn.execute("DELETE FROM monthly WHERE server_id=?", (server_id,))
+        conn.execute("DELETE FROM sent_alerts WHERE key LIKE ?", ("traffic:" + server_id + ":%",))
+        conn.execute("DELETE FROM sent_alerts WHERE key=?", ("offline:" + server_id,))
+        conn.execute("DELETE FROM bindings WHERE server_id=?", (server_id,))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+    print("已删除服务器：%s（配置和它的历史流量记录都清掉了，其他服务器不受影响）" % server_id)
+
+
+def main():
+    if len(sys.argv) >= 4 and sys.argv[1] == "add-server":
+        add_server(
+            sys.argv[2], sys.argv[3],
+            sys.argv[4] if len(sys.argv) >= 5 else "",
+            sys.argv[5] if len(sys.argv) >= 6 else "0",
+            sys.argv[6] if len(sys.argv) >= 7 else "tx",
+            sys.argv[7] if len(sys.argv) >= 8 else "1",
+            sys.argv[8] if len(sys.argv) >= 9 else "",
+        )
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "test-alert":
+        cfg = load_config()
+        notify(cfg, "✅ Corg Panel 告警测试：能收到这条，说明推送通道配好了。")
+        print("测试告警已发出（发到哪个通道取决于 config.json 里 alerts 的配置）")
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "list":
+        list_servers()
+        return
+    if len(sys.argv) >= 5 and sys.argv[1] == "set-quota":
+        set_quota(sys.argv[2], sys.argv[3], sys.argv[4])
+        return
+    if len(sys.argv) >= 5 and sys.argv[1] == "set-throttle":
+        set_throttle(sys.argv[2], sys.argv[3], sys.argv[4])
+        return
+    if len(sys.argv) >= 3 and sys.argv[1] == "unthrottle":
+        unthrottle_cmd(sys.argv[2])
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "throttle-status":
+        throttle_status(sys.argv[2] if len(sys.argv) >= 3 else "")
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-reset":
+        set_reset(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 3 and sys.argv[1] == "remove-server":
+        remove_server(sys.argv[2])
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "alerts":
+        alerts_status()
+        return
+    if len(sys.argv) >= 3 and sys.argv[1] == "set-alert":
+        set_alert(sys.argv[2:])
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "appearance":
+        appearance()
+        return
+    if len(sys.argv) >= 3 and sys.argv[1] == "set-title":
+        set_title(" ".join(sys.argv[2:]))
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-name":
+        set_name(sys.argv[2], " ".join(sys.argv[3:]))
+        return
+    if len(sys.argv) >= 3 and sys.argv[1] == "set-bg":
+        set_bg(sys.argv[2])
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "set-github-token":
+        set_github_token(sys.argv[2] if len(sys.argv) >= 3 else "")
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "set-webhook-secret":
+        set_webhook_secret(sys.argv[2] if len(sys.argv) >= 3 else "")
+        return
+    if len(sys.argv) >= 3 and sys.argv[1] == "set-github-repo":
+        set_github_repo(sys.argv[2])
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "github-status":
+        github_status()
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "login-info":
+        login_info()
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-login":
+        set_login(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-expire":
+        set_expire(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-country":
+        set_country(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-offset":
+        set_offset(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-reset":
+        set_reset(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "pair-list":
+        pair_list()
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "pair-approve":
+        pair_approve(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 3 and sys.argv[1] == "pair-reject":
+        pair_reject(sys.argv[2])
+        return
+    cfg = load_config()
+    Handler.cfg = cfg
+    try:
+        _CFG_MTIME["t"] = os.path.getmtime(CONFIG_PATH)
+    except OSError:
+        pass
+    port = int(cfg.get("port", 25800))
+    threading.Thread(target=alert_loop, args=(cfg,), daemon=True).start()
+    httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    print("Corg Panel 已启动: http://0.0.0.0:%d  (服务器 %d 台)" % (port, len(cfg.get("servers", []))))
+    httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+CORG_PANEL_PY_EOF
+}
+
+write_agent_sh() {
+mkdir -p "$1"
+cat > "$1/agent.sh" <<'CORG_AGENT_SH_EOF'
+#!/usr/bin/env bash
+# Corg Panel 采集端：在被监控的服务器上运行，只向面板上报数据，不监听任何端口，不接受任何指令。
+# 配置文件：/opt/corg-agent/agent.conf（PANEL_URL / TOKEN / INTERVAL / PING_TARGETS）
+set -u
+
+CONF="${CORG_AGENT_CONF:-/opt/corg-agent/agent.conf}"
+[ -f "$CONF" ] && . "$CONF"
+PANEL_URL="${PANEL_URL:-}"
+TOKEN="${TOKEN:-}"
+INTERVAL="${INTERVAL:-60}"
+AUTO_UPDATE="${AUTO_UPDATE:-1}"
+THROTTLE_STATE="$(dirname "$CONF")/throttle.state"
+THROTTLE_HOLD="$(dirname "$CONF")/throttle.hold"
+LOSS_STATE="$(dirname "$CONF")/loss.state"
+TCP_RETRANS_STATE="$(dirname "$CONF")/tcp_retrans.state"
+PING_TARGETS="${PING_TARGETS:-电信|202.102.134.68,联通|210.21.196.6,移动|211.136.192.6}"
+SELF_PATH="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+AGENT_SHA="$(sha256sum "$SELF_PATH" 2>/dev/null | cut -d' ' -f1)"
+
+if [ -z "$PANEL_URL" ]; then
+  echo "缺少 PANEL_URL 配置" >&2
+  exit 1
+fi
+
+json_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+country_code() {
+  local dir cache cc now mt src
+  dir=$(dirname "$CONF")
+  cache="$dir/country.cache"
+  if test -f "$cache"; then
+    mt=$(stat -c %Y "$cache" 2>/dev/null || echo 0)
+    now=$(date +%s)
+    if test $((now - mt)) -lt 604800; then
+      cat "$cache" 2>/dev/null
+      return
+    fi
+  fi
+  cc=""
+  for src in "https://ipapi.co/country/" "https://ipinfo.io/country"; do
+    cc=$(curl -s -m 5 "$src" 2>/dev/null | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+    case "$cc" in
+      [a-z][a-z]) break;;
+      *) cc="";;
+    esac
+  done
+  case "$cc" in
+    [a-z][a-z]) printf '%s' "$cc" > "$cache" 2>/dev/null; printf '%s' "$cc";;
+    *) printf '';;
+  esac
+}
+
+ip_address() {
+  local dir cache ip now mt src
+  dir=$(dirname "$CONF")
+  cache="$dir/ip.cache"
+  if test -f "$cache"; then
+    mt=$(stat -c %Y "$cache" 2>/dev/null || echo 0)
+    now=$(date +%s)
+    if test $((now - mt)) -lt 604800; then
+      cat "$cache" 2>/dev/null
+      return
+    fi
+  fi
+  ip=""
+  for src in "https://ipapi.co/ip/" "https://ifconfig.me/ip" "https://icanhazip.com" "https://ip.sb"; do
+    ip=$(curl -4 -s -m 5 "$src" 2>/dev/null | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)
+    case "$ip" in
+      *.*.*.*) break;;
+      *) ip="";;
+    esac
+  done
+  if test -z "$ip"; then
+    for src in "https://ipapi.co/ip/" "https://ifconfig.me/ip" "https://icanhazip.com" "https://ip.sb"; do
+      ip=$(curl -s -m 5 "$src" 2>/dev/null | grep -Eo '([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}' | head -n 1)
+      case "$ip" in
+        *:*) break;;
+        *) ip="";;
+      esac
+    done
+  fi
+  case "$ip" in
+    *.*.*.*) printf '%s' "$ip" > "$cache" 2>/dev/null; printf '%s' "$ip";;
+    *:*) printf '%s' "$ip" > "$cache" 2>/dev/null; printf '%s' "$ip";;
+    *) printf '';;
+  esac
+}
+
+agent_id() {
+  local dir f id
+  dir=$(dirname "$CONF")
+  f="$dir/agent.id"
+  if test -f "$f"; then
+    cat "$f" 2>/dev/null
+    return
+  fi
+  if test -f /proc/sys/kernel/random/uuid; then
+    id=$(cat /proc/sys/kernel/random/uuid)
+  else
+    id="$(hostname)-$(date +%s)-$RANDOM$RANDOM"
+  fi
+  printf '%s' "$id" > "$f" 2>/dev/null
+  printf '%s' "$id"
+}
+
+try_pair() {
+  local aid resp tok
+  aid=$(agent_id)
+  resp=$(curl -s -m 10 -X POST -H "Content-Type: application/json" \
+    --data "{\"agent_id\":\"$aid\",\"hostname\":\"$(json_escape "$(hostname)")\"}" \
+    "$PANEL_URL/api/pair" 2>/dev/null)
+  case "$resp" in
+    *'"bound"'*)
+      tok=$(printf '%s' "$resp" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+      if test -n "$tok"; then
+        if grep -q '^TOKEN=' "$CONF" 2>/dev/null; then
+          sed -i "s|^TOKEN=.*|TOKEN=\"$tok\"|" "$CONF"
+        else
+          printf 'TOKEN="%s"\n' "$tok" >> "$CONF"
+        fi
+        TOKEN="$tok"
+        echo "已自动绑定并领到 Token，开始上报" >&2
+      fi
+      ;;
+  esac
+}
+
+cpu_model() {
+  local m
+  m=$(lscpu 2>/dev/null | awk -F: '/Model name/{sub(/^[ \t]+/, "", $2); print $2; exit}')
+  if [ -z "$m" ]; then
+    m=$(grep -m1 -E 'model name|^Model' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//')
+  fi
+  [ -z "$m" ] && m=$(uname -m)
+  printf '%s' "$m"
+}
+
+os_name() {
+  local pretty name ver
+  pretty=""
+  if test -f /etc/os-release; then
+    pretty=$(grep '^PRETTY_NAME=' /etc/os-release | head -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'")
+    if test -z "$pretty"; then
+      name=$(grep '^NAME=' /etc/os-release | head -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'")
+      ver=$(grep '^VERSION_ID=' /etc/os-release | head -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'")
+      pretty="$name $ver"
+    fi
+  fi
+  pretty=$(printf '%s' "$pretty" | sed 's/^ *//; s/ *$//')
+  if test -z "$pretty"; then
+    pretty="$(uname -s) $(uname -r)"
+  fi
+  printf '%s' "$pretty"
+}
+
+cpu_pct() {
+  local a b ida idb ta tb
+  a=$(head -1 /proc/stat)
+  sleep 1
+  b=$(head -1 /proc/stat)
+  ida=$(echo "$a" | awk '{print $5+$6}'); ta=$(echo "$a" | awk '{s=0; for(i=2;i<=11;i++) s+=$i; print s}')
+  idb=$(echo "$b" | awk '{print $5+$6}'); tb=$(echo "$b" | awk '{s=0; for(i=2;i<=11;i++) s+=$i; print s}')
+  awk -v i=$((idb - ida)) -v t=$((tb - ta)) 'BEGIN{ if(t<=0){print 0} else {printf "%.1f", (1 - i/t) * 100} }'
+}
+
+iface_name() {
+  local d
+  d=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+  [ -z "$d" ] && d="eth0"
+  printf '%s' "$d"
+}
+
+ping_probe() {
+  # $1 = IP；输出：<平均延迟 ms 或 null> <发出包数> <丢失包数>
+  # 丢包不单独多发包：直接用这次延迟探测的 3 个包，攒到 loss.state 里按 10 分钟滚动算。
+  local out
+  out=$(ping -c 3 -W 2 -q "$1" 2>/dev/null)
+  printf '%s' "$out" | awk '
+    /packets transmitted/ { sent=$1; recv=$4 }
+    /rtt|round-trip/ { split($4, a, "/"); ms=sprintf("%.1f", a[2]) }
+    END {
+      if (sent == "") sent=0
+      if (recv == "") recv=0
+      lost = sent - recv
+      if (lost < 0) lost=0
+      if (ms == "") ms="null"
+      printf "%s %d %d\n", ms, sent, lost
+    }'
+}
+
+loss_record() {
+  # $1=运营商 $2=发出 $3=丢失：记到 loss.state，只保留最近 10 分钟的记录
+  local now cutoff tmp
+  now=$(date +%s)
+  cutoff=$((now - 600))
+  tmp="$LOSS_STATE.tmp"
+  if test -f "$LOSS_STATE"; then
+    awk -v c="$cutoff" '$1 > c' "$LOSS_STATE" > "$tmp" 2>/dev/null || : > "$tmp"
+  else
+    : > "$tmp"
+  fi
+  printf '%s %s %s %s\n' "$now" "$1" "$2" "$3" >> "$tmp"
+  mv "$tmp" "$LOSS_STATE"
+}
+
+loss_pct() {
+  # $1=运营商：最近 10 分钟的总丢包率（1 位小数），没数据返回空
+  local vals sent lost
+  test -f "$LOSS_STATE" || return
+  vals=$(awk -v l="$1" '$2 == l { s += $3; d += $4 } END { printf "%d %d", s+0, d+0 }' "$LOSS_STATE")
+  sent=${vals%% *}; lost=${vals##* }
+  if [ "$sent" -gt 0 ]; then
+    awk -v s="$sent" -v d="$lost" 'BEGIN{ printf "%.1f", d/s*100 }'
+  fi
+}
+
+tcp_retrans_rate() {
+  # /proc/net/snmp 的 Tcp 计数器：最近 10 分钟的真实流量重传率（1 位小数），没数据返回空
+  # 原理：OutSegs=发出段数，RetransSegs=重传段数；滚动窗口内（最早→最新采样）差值算重传率
+  # 只读本机内核计数器，不发任何包，零网络负担、零封号风险
+  local cur cur_out cur_re now first last f_out f_re l_out l_re out_d re_d
+  test -r /proc/net/snmp || return
+  cur=$(awk '/^Tcp:/{ if (!h) { for (i=2;i<=NF;i++) { if ($i=="OutSegs") oi=i; if ($i=="RetransSegs") ri=i } h=1 } else { print $oi" "$ri; exit } }' /proc/net/snmp)
+  [ -n "$cur" ] || return
+  cur_out=${cur%% *}; cur_re=${cur##* }
+  now=$(date +%s)
+  printf '%s %s %s\n' "$now" "$cur_out" "$cur_re" >> "$TCP_RETRANS_STATE" 2>/dev/null
+  awk -v now="$now" '$1 > now - 600' "$TCP_RETRANS_STATE" > "$TCP_RETRANS_STATE.tmp" 2>/dev/null && mv "$TCP_RETRANS_STATE.tmp" "$TCP_RETRANS_STATE" 2>/dev/null
+  first=$(head -1 "$TCP_RETRANS_STATE" 2>/dev/null)
+  last=$(tail -1 "$TCP_RETRANS_STATE" 2>/dev/null)
+  [ -n "$first" ] && [ -n "$last" ] && [ "$first" != "$last" ] || return
+  f_out=$(echo "$first" | awk '{print $2}'); f_re=$(echo "$first" | awk '{print $3}')
+  l_out=$(echo "$last" | awk '{print $2}'); l_re=$(echo "$last" | awk '{print $3}')
+  out_d=$((l_out - f_out)); re_d=$((l_re - f_re))
+  [ "$out_d" -gt 0 ] || return
+  [ "$re_d" -ge 0 ] || return
+  awk -v r="$re_d" -v o="$out_d" 'BEGIN{ printf "%.1f", r/o*100 }'
+}
+
+vnstat_month() {
+  command -v vnstat >/dev/null 2>&1 || return
+  command -v python3 >/dev/null 2>&1 || return
+  local out
+  out=$(vnstat --json m -i "$iface" 2>/dev/null | python3 -c 'import sys,json,datetime; d=json.load(sys.stdin); t=datetime.date.today(); ms=d["interfaces"][0]["traffic"]["months"]; m=[x for x in ms if x["date"]["year"]==t.year and x["date"]["month"]==t.month]; print(str(m[0]["rx"])+" "+str(m[0]["tx"])) if m else print("")' 2>/dev/null)
+  test -n "$out" && printf '%s' "$out"
+}
+
+period_key() {
+  # $1 = 重置日 -> 本周期开始日期 YYYY-MM-DD（面板同一个算法）
+  local rd y m d
+  rd=$((10#$1))
+  y=$(date +%Y); m=$(date +%m); d=$(date +%d)
+  d=$((10#$d))
+  if [ "$d" -ge "$rd" ]; then
+    printf '%s-%s-%02d' "$y" "$m" "$rd"
+  else
+    if [ "$m" = "01" ]; then y=$((y - 1)); m=12; else m=$((10#$m - 1)); fi
+    printf '%s-%02d-%02d' "$y" "$m" "$rd"
+  fi
+}
+
+throttle_state_get() {
+  local key=$1
+  test -f "$THROTTLE_STATE" || return
+  grep "^$key=" "$THROTTLE_STATE" 2>/dev/null | tail -1 | cut -d= -f2-
+}
+
+throttle_state_set() {
+  local key=$1 val=$2 tmp
+  tmp="$THROTTLE_STATE.tmp"
+  if test -f "$THROTTLE_STATE"; then grep -v "^$key=" "$THROTTLE_STATE" > "$tmp" 2>/dev/null; else : > "$tmp"; fi
+  printf '%s=%s\n' "$key" "$val" >> "$tmp"
+  mv "$tmp" "$THROTTLE_STATE"
+}
+
+panel_host() {
+  printf '%s' "$PANEL_URL" | sed -e 's#^[a-zA-Z]*://##' -e 's#/.*##' -e 's#:.*##'
+}
+
+panel_ips() {
+  local host ips
+  host=$(panel_host)
+  case "$host" in
+    ""|"localhost"|"127.0.0.1"|"::1") return;;
+  esac
+  ips=$(getent hosts "$host" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')
+  printf '%s' "$ips"
+}
+
+clear_throttle() {
+  local iface=$1
+  if command -v tc >/dev/null 2>&1; then
+    tc qdisc del dev "$iface" root 2>/dev/null
+  fi
+  if command -v iptables >/dev/null 2>&1; then
+    iptables -D OUTPUT -j CORG_CUTOFF 2>/dev/null
+    iptables -F CORG_CUTOFF 2>/dev/null
+    iptables -X CORG_CUTOFF 2>/dev/null
+  fi
+  throttle_state_set mode none
+  throttle_state_set mbps 0
+}
+
+apply_limit() {
+  # $1=网卡 $2=Mbps：tc TBF 限出站
+  local iface=$1 mbps=$2
+  command -v tc >/dev/null 2>&1 || { echo "限速需要 tc，未安装，跳过限速（上报不受影响）" >&2; return 1; }
+  tc qdisc del dev "$iface" root 2>/dev/null
+  if tc qdisc add dev "$iface" root tbf rate "${mbps}mbit" burst 32kbit latency 400ms 2>/dev/null; then
+    throttle_state_set mode limit
+    throttle_state_set mbps "$mbps"
+    return 0
+  fi
+  echo "tc 限速应用失败" >&2
+  return 1
+}
+
+apply_cutoff() {
+  # $1=网卡：iptables 保底断流，只放行 SSH、DNS、回面板的流量和本机回环
+  local iface=$1 ips ip
+  command -v iptables >/dev/null 2>&1 || { echo "断流需要 iptables，未安装，跳过断流（上报不受影响）" >&2; return 1; }
+  command -v tc >/dev/null 2>&1 && tc qdisc del dev "$iface" root 2>/dev/null
+  iptables -N CORG_CUTOFF 2>/dev/null || iptables -F CORG_CUTOFF 2>/dev/null
+  iptables -A CORG_CUTOFF -o lo -j ACCEPT
+  iptables -A CORG_CUTOFF -p tcp --sport 22 -j ACCEPT
+  iptables -A CORG_CUTOFF -p tcp --dport 22 -j ACCEPT
+  iptables -A CORG_CUTOFF -p udp --dport 53 -j ACCEPT
+  iptables -A CORG_CUTOFF -p tcp --dport 53 -j ACCEPT
+  ips=$(panel_ips)
+  for ip in $ips; do
+    iptables -A CORG_CUTOFF -d "$ip" -p tcp --dport 443 -j ACCEPT
+  done
+  iptables -A CORG_CUTOFF -j DROP
+  iptables -C OUTPUT -j CORG_CUTOFF 2>/dev/null || iptables -I OUTPUT 1 -j CORG_CUTOFF
+  throttle_state_set mode cutoff
+  throttle_state_set mbps 0
+  throttle_state_set panel_ips "$ips"
+  return 0
+}
+
+reconcile_throttle() {
+  # $1=上报响应体（可能为空） $2=curl 退出码：按面板指令执行/解除限速
+  local resp=$1 ok=$2 iface now last_ok cur_mode cur_mbps want_mode want_mbps reset_day period hold_period cur_period ips stored
+  iface=$(iface_name)
+  now=$(date +%s)
+  if [ "$ok" = "0" ] && [ -n "$resp" ]; then
+    throttle_state_set last_ok "$now"
+  fi
+  last_ok=$(throttle_state_get last_ok)
+  if [ -n "$last_ok" ] && [ $((now - last_ok)) -gt 300 ]; then
+    cur_mode=$(throttle_state_get mode)
+    if [ "$cur_mode" != "none" ] && [ -n "$cur_mode" ]; then
+      echo "超过 5 分钟没收到面板响应，自动解除限速/断流（保底）" >&2
+      clear_throttle "$iface"
+    fi
+    return
+  fi
+  # 这轮没拿到可用指令 -> 保持现状，等下轮（只有 5 分钟保底会清）
+  if [ "$ok" != "0" ] || [ -z "$resp" ]; then
+    return
+  fi
+  want_mode=$(printf '%s' "$resp" | sed -n 's/.*"mode"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' | head -n 1)
+  want_mbps=$(printf '%s' "$resp" | sed -n 's/.*"limit_mbps"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -n 1)
+  reset_day=$(printf '%s' "$resp" | sed -n 's/.*"reset_day"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -n 1)
+  period=$(printf '%s' "$resp" | sed -n 's/.*"period"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+  [ -z "$want_mode" ] && want_mode="none"
+  [ -z "$want_mbps" ] && want_mbps=0
+  [ -z "$reset_day" ] && reset_day=1
+  throttle_state_set want "$want_mode"
+  throttle_state_set reset_day "$reset_day"
+  # 本机手动解除（hold）只对当前周期有效
+  if test -f "$THROTTLE_HOLD" && [ -n "$period" ]; then
+    hold_period=$(cat "$THROTTLE_HOLD" 2>/dev/null)
+    if [ "$hold_period" = "$period" ]; then
+      want_mode="none"
+    fi
+  fi
+  # 周期滚动（到了重置日）-> 清掉旧状态，等新指令
+  if [ -n "$period" ]; then
+    cur_period=$(period_key "$reset_day")
+    if [ "$cur_period" != "$period" ]; then
+      cur_mode=$(throttle_state_get mode)
+      if [ "$cur_mode" != "none" ] && [ -n "$cur_mode" ]; then
+        clear_throttle "$iface"
+      fi
+      return
+    fi
+    throttle_state_set period "$period"
+  fi
+  # 只在状态变化时才动手，避免每 20/60 秒重复刷规则
+  cur_mode=$(throttle_state_get mode)
+  cur_mbps=$(throttle_state_get mbps)
+  [ -z "$cur_mode" ] && cur_mode="none"
+  [ -z "$cur_mbps" ] && cur_mbps=0
+  if [ "$want_mode" = "$cur_mode" ] && { [ "$want_mode" != "limit" ] || [ "$want_mbps" = "$cur_mbps" ]; }; then
+    if [ "$want_mode" = "cutoff" ]; then
+      ips=$(panel_ips)
+      stored=$(throttle_state_get panel_ips)
+      if [ "$ips" != "$stored" ]; then apply_cutoff "$iface"; fi
+    fi
+    return
+  fi
+  case "$want_mode" in
+    limit) apply_limit "$iface" "$want_mbps" || clear_throttle "$iface";;
+    cutoff) apply_cutoff "$iface" || clear_throttle "$iface";;
+    *) clear_throttle "$iface";;
+  esac
+}
+
+collect_and_send() {
+  local iface model cores pct mem_total mem_avail mem_used disk_used disk_total rx tx load1 tcp up pings_json cc ipaddr osname vstat vrx vtx
+  iface=$(iface_name)
+  model=$(json_escape "$(cpu_model)")
+  cores=$(nproc 2>/dev/null || echo 1)
+  pct=$(cpu_pct)
+  mem_total=$(awk '/MemTotal/{print $2 * 1024}' /proc/meminfo)
+  mem_avail=$(awk '/MemAvailable/{print $2 * 1024}' /proc/meminfo)
+  mem_used=$((mem_total - mem_avail))
+  disk_used=$(df -B1 --output=used / 2>/dev/null | tail -1 | tr -d ' ')
+  disk_total=$(df -B1 --output=size / 2>/dev/null | tail -1 | tr -d ' ')
+  rx=$(cat "/sys/class/net/$iface/statistics/rx_bytes" 2>/dev/null || echo 0)
+  tx=$(cat "/sys/class/net/$iface/statistics/tx_bytes" 2>/dev/null || echo 0)
+  [ -z "$rx" ] && rx=0
+  [ -z "$tx" ] && tx=0
+  load1=$(awk '{print $1}' /proc/loadavg)
+  tcp=$(ss -s 2>/dev/null | awk '/^TCP:/{print $2}')
+  if [ -z "$tcp" ]; then
+    tcp=$(( $(wc -l < /proc/net/tcp) - 1 ))
+  fi
+  up=$(awk '{print int($1)}' /proc/uptime)
+
+  pings_json=""
+  local IFS=','
+  for item in $PING_TARGETS; do
+    local label="${item%%|*}" ip="${item##*|}" probe ms sent lost lp
+    probe=$(ping_probe "$ip")
+    ms=${probe%% *}; probe=${probe#* }
+    sent=${probe%% *}; lost=${probe##* }
+    loss_record "$label" "$sent" "$lost"
+    lp=$(loss_pct "$label")
+    [ -n "$pings_json" ] && pings_json="$pings_json,"
+    pings_json="$pings_json{\"label\":\"$(json_escape "$label")\",\"ms\":$ms"
+    if [ -n "$lp" ]; then
+      pings_json="$pings_json,\"loss\":$lp"
+    fi
+    pings_json="$pings_json}"
+  done
+  unset IFS
+
+  # TCP 重传率：最近 10 分钟真实流量的重传率（读内核计数器，不发包）
+  local tretrans tretrans_json
+  tretrans=$(tcp_retrans_rate)
+  if [ -n "$tretrans" ]; then tretrans_json="$tretrans"; else tretrans_json="null"; fi
+
+  cc=$(country_code)
+  ipaddr=$(ip_address)
+  osname=$(json_escape "$(os_name)")
+  vstat=$(vnstat_month)
+  if test -n "$vstat"; then
+    vrx=${vstat%% *}
+    vtx=${vstat##* }
+  else
+    vrx=null
+    vtx=null
+  fi
+  local tstate twant
+  tstate=$(throttle_state_get mode); [ -z "$tstate" ] && tstate="none"
+  twant=$(throttle_state_get want)
+  if [ "$tstate" = "none" ] && { [ "$twant" = "limit" ] || [ "$twant" = "cutoff" ]; } && test -f "$THROTTLE_HOLD"; then tstate="held"; fi
+  local json
+  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","os":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s"}' \
+    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$osname" "$vrx" "$vtx" "$tstate" "$AGENT_SHA")
+
+  local resp rc
+  resp=$(curl -s -m 10 -X POST \
+    -H "X-Token: $TOKEN" \
+    -H "Content-Type: application/json" \
+    --data "$json" \
+    "$PANEL_URL/api/report" 2>/dev/null)
+  rc=$?
+  reconcile_throttle "$resp" "$rc"
+  check_update "$resp"
+}
+
+check_update() {
+  # $1 = 面板回包。如果面板说有新版 agent 且和本机不同，就自己去面板拉新文件：
+  # 校验 SHA-256 + 语法检查都通过才替换，替换完重启服务。面板只是在回包里告诉你有新版，
+  # 是你自己去拉的，不是面板给你下命令。
+  local resp=$1 want_sha url tmp new_sha
+  [ "${AUTO_UPDATE:-1}" = "1" ] || return
+  want_sha=$(printf '%s' "$resp" | sed -n 's/.*"agent_sha"[[:space:]]*:[[:space:]]*"\([0-9a-f]*\)".*/\1/p' | head -n 1)
+  [ -n "$want_sha" ] || return
+  [ -n "$AGENT_SHA" ] || return
+  [ "$want_sha" != "$AGENT_SHA" ] || return
+  url=$(printf '%s' "$resp" | sed -n 's/.*"agent_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+  [ -n "$url" ] || return
+  case "$url" in
+    /*) url="$PANEL_URL$url";;
+  esac
+  tmp="$(dirname "$CONF")/agent.new"
+  if ! curl -fsSL -m 30 -H "X-Agent-Token: $TOKEN" -o "$tmp" "$url" 2>/dev/null; then
+    echo "自动更新：下载失败，跳过" >&2
+    rm -f "$tmp"
+    return
+  fi
+  new_sha=$(sha256sum "$tmp" 2>/dev/null | cut -d' ' -f1)
+  if [ "$new_sha" != "$want_sha" ]; then
+    echo "自动更新：校验和不符，跳过（不要这个文件）" >&2
+    rm -f "$tmp"
+    return
+  fi
+  if ! bash -n "$tmp" 2>/dev/null; then
+    echo "自动更新：语法检查失败，跳过" >&2
+    rm -f "$tmp"
+    return
+  fi
+  cp -f "$SELF_PATH" "$(dirname "$CONF")/agent.sh.bak-$(date +%Y%m%d%H%M)" 2>/dev/null
+  cp -f "$tmp" "$SELF_PATH" && chmod +x "$SELF_PATH" && rm -f "$tmp"
+  echo "自动更新：已换成新版 agent，重启服务…" >&2
+  systemctl restart corg-agent 2>/dev/null || exec bash "$SELF_PATH"
+}
+
+if [ "${1:-}" = "version" ]; then
+  echo "agent SHA-256：${AGENT_SHA:-（算不出来）}"
+  echo "自动更新：${AUTO_UPDATE:-1}（1=开，0=关）"
+  exit 0
+fi
+if [ "${1:-}" = "unthrottle" ]; then
+  iface=$(iface_name)
+  clear_throttle "$iface"
+  rd=$(throttle_state_get reset_day); [ -z "$rd" ] && rd=1
+  printf '%s' "$(period_key "$rd")" > "$THROTTLE_HOLD" 2>/dev/null
+  echo "已在本地解除限速/断流，本周期内不再执行（面板上的解除按钮同样有效）" >&2
+  exit 0
+fi
+if [ "${1:-}" = "throttle-status" ]; then
+  echo "当前执行：$(throttle_state_get mode)（限速值 $(throttle_state_get mbps) Mbps），周期：$(throttle_state_get period)，上次收到面板响应：$(throttle_state_get last_ok)"
+  exit 0
+fi
+if [ "${1:-}" = "--once" ]; then
+  if [ -z "$TOKEN" ]; then
+    try_pair
+  fi
+  if [ -n "$TOKEN" ]; then
+    collect_and_send
+  else
+    echo "还在等面板批准绑定（去面板机 setup.sh 菜单：服务器管理 → 待绑定的 Agent）" >&2
+  fi
+  exit 0
+fi
+
+while true; do
+  if [ -z "$TOKEN" ]; then
+    try_pair
+  fi
+  if [ -n "$TOKEN" ]; then
+    collect_and_send
+  fi
+  sleep "$INTERVAL"
+done
+CORG_AGENT_SH_EOF
+chmod +x "$1/agent.sh"
+}
+
+write_updater_sh() {
+mkdir -p "$1"
+cat > "$1/updater.sh" <<'CORG_UPDATER_SH_EOF'
+#!/usr/bin/env bash
+# Corg Panel 自动更新器（Oracle 面板机专用）
+# 由 GitHub webhook 触发（面板 _handle_github_webhook detached 启动），也可以手动跑。
+# 只做：从 GitHub 拉新文件 -> 校验 -> 备份 -> 替换 -> 重启 -> 健康检查 -> 失败回滚。
+# 面板本身不向任何服务器下命令；DediRock/CC 的 agent 是下次上报时自己从面板拉新版。
+set -u
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+CONFIG="$DIR/config.json"
+LOG="$DIR/update.log"
+STATUS="$DIR/update-status.json"
+COMMIT="${1:-}"
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>/dev/null; echo "$*" >&2; }
+
+write_status() {
+  # $1=success|failed  $2=错误信息（可空）
+  python3 - "$STATUS" "$1" "$COMMIT" "$2" <<'PYEOF' 2>/dev/null
+import json, sys, time
+p, result, commit, err = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = {"result": result, "commit": commit, "ts": int(time.time())}
+if err:
+    d["error"] = err
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(d, f, ensure_ascii=False)
+PYEOF
+}
+
+cfg_get() {
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else ""))' "$CONFIG" "$1" "${2:-}" 2>/dev/null
+}
+
+REPO="$(cfg_get github_repo "caoj8898-tech/corg-panel")"
+BRANCH="$(cfg_get github_branch "main")"
+TOKEN="$(cfg_get github_token "")"
+PORT="$(cfg_get port "25800")"
+RAW_BASE="${CORG_GITHUB_RAW_BASE:-https://raw.githubusercontent.com}"
+
+log "自动更新开始：仓库 $REPO@$BRANCH，提交 ${COMMIT:-（未知）}"
+if [ -z "$REPO" ] || [ "${REPO#*/}" = "$REPO" ]; then
+  log "仓库名不对：$REPO"
+  write_status failed "仓库名不对：$REPO"
+  exit 1
+fi
+
+# 1) 拉新文件（私有仓库用 token；公开仓库不用）
+AUTH=()
+if [ -n "$TOKEN" ]; then AUTH=(-H "Authorization: Bearer $TOKEN"); fi
+TMPD="$(mktemp -d)"
+if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/panel.py" "$RAW_BASE/$REPO/$BRANCH/panel.py"; then
+  log "下载 panel.py 失败"
+  write_status failed "下载 panel.py 失败"
+  rm -rf "$TMPD"
+  exit 1
+fi
+if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/agent.sh" "$RAW_BASE/$REPO/$BRANCH/agent.sh"; then
+  log "下载 agent.sh 失败"
+  write_status failed "下载 agent.sh 失败"
+  rm -rf "$TMPD"
+  exit 1
+fi
+
+# 2) 校验：语法不过就直接停，什么都不换
+if ! python3 -m py_compile "$TMPD/panel.py" 2>/dev/null; then
+  log "panel.py 语法检查失败，不更新"
+  write_status failed "panel.py 语法检查失败"
+  rm -rf "$TMPD"
+  exit 1
+fi
+if ! bash -n "$TMPD/agent.sh" 2>/dev/null; then
+  log "agent.sh 语法检查失败，不更新"
+  write_status failed "agent.sh 语法检查失败"
+  rm -rf "$TMPD"
+  exit 1
+fi
+PANEL_SHA="$(sha256sum "$TMPD/panel.py" | cut -d' ' -f1)"
+AGENT_SHA="$(sha256sum "$TMPD/agent.sh" | cut -d' ' -f1)"
+log "校验通过：panel $PANEL_SHA，agent $AGENT_SHA"
+
+# 3) 备份 + 替换（面板先换，agent 后换；latest.json 写好，agent 下次上报就能看到新版）
+TS="$(date +%Y%m%d%H%M%S)"
+cp -f "$DIR/panel.py" "$DIR/panel.py.bak-$TS" 2>/dev/null
+cp -f "$TMPD/panel.py" "$DIR/panel.py"
+cp -f "$TMPD/agent.sh" "$DIR/agent.sh"
+python3 - "$DIR/latest.json" "$AGENT_SHA" "$PANEL_SHA" "$COMMIT" <<'PYEOF' 2>/dev/null
+import json, sys, time
+p, agent_sha, panel_sha, commit = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = {"agent_sha": agent_sha, "panel_sha": panel_sha, "commit": commit, "updated_ts": int(time.time())}
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(d, f, ensure_ascii=False)
+PYEOF
+rm -rf "$TMPD"
+log "文件已替换，重启面板…"
+
+# 4) 重启面板 + 健康检查（/login 应返回 200），不行就回滚
+systemctl restart corg-panel 2>/dev/null
+OK=0
+for i in $(seq 1 15); do
+  sleep 1
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/login" 2>/dev/null || echo 000)
+  if [ "$code" = "200" ]; then OK=1; break; fi
+done
+if [ "$OK" != "1" ]; then
+  log "面板重启后不健康（/login 不是 200），回滚到备份并重启"
+  cp -f "$DIR/panel.py.bak-$TS" "$DIR/panel.py" 2>/dev/null
+  systemctl restart corg-panel 2>/dev/null
+  write_status failed "面板重启后不健康，已回滚到备份"
+  exit 1
+fi
+log "面板已恢复（/login 200），更新 Oracle 本机 agent…"
+
+# 5) Oracle 本机 agent 也换新并重启（DediRock/CC 下次上报时自己从面板拉）
+AGENT_DIR="/opt/corg-agent"
+if [ -d "$AGENT_DIR" ]; then
+  cp -f "$AGENT_DIR/agent.sh" "$AGENT_DIR/agent.sh.bak-$TS" 2>/dev/null
+  cp -f "$DIR/agent.sh" "$AGENT_DIR/agent.sh" 2>/dev/null
+  chmod +x "$AGENT_DIR/agent.sh" 2>/dev/null
+  systemctl restart corg-agent 2>/dev/null
+fi
+
+write_status success ""
+log "自动更新完成：提交 ${COMMIT:-（未知）}，panel $PANEL_SHA，agent $AGENT_SHA"
+exit 0
+CORG_UPDATER_SH_EOF
+chmod +x "$1/updater.sh" 2>/dev/null || true
+}
+
+do_panel() {
+need_root
+write_panel_py "$DEST_PANEL"
+write_updater_sh "$DEST_PANEL"
+if test ! -f "$DEST_PANEL/config.json"; then
+local lu="" lp="" lp2=""
+ask "设置面板登录名（回车 = admin）：" lu
+ask_secret "设置面板登录密码（至少 6 位；回车 = 系统自动生成）：" lp
+if test -n "$lp"; then
+ask_secret "再输一遍密码确认：" lp2
+if test "$lp" != "$lp2" || test "${#lp}" -lt 6; then
+echo "两次密码不一致或不足 6 位，改用系统自动生成"
+lp=""
+fi
+fi
+CORG_NEW_USER="${lu:-admin}" CORG_NEW_PASS="$lp" python3 -c "import json,secrets,os; u=os.environ.get('CORG_NEW_USER') or 'admin'; p=os.environ.get('CORG_NEW_PASS') or secrets.token_urlsafe(12); cfg={'port':25800,'dashboard_user':u,'dashboard_password':p,'servers':[],'alerts':{'enabled':True,'traffic_thresholds':[80,90,100],'offline_minutes':5,'telegram':{'bot_token':'','chat_id':''},'serverchan_sendkey':'','webhook_url':''}}; open('/opt/corg-panel/config.json','w',encoding='utf-8').write(json.dumps(cfg,ensure_ascii=False,indent=2)); print('面板登录已设置：用户',u,'| 密码',(p if not os.environ.get('CORG_NEW_PASS') else '你刚设置的那一个'))"
+else
+echo "已有 config.json，保留原配置（密码在文件里）"
+fi
+cat > /etc/systemd/system/corg-panel.service <<'SVCEOF'
+[Unit]
+Description=Corg Panel (server monitor dashboard)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/corg-panel
+ExecStart=/usr/bin/python3 /opt/corg-panel/panel.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+SVCEOF
+systemctl daemon-reload
+systemctl enable corg-panel
+systemctl restart corg-panel
+local ip
+ip=$(curl -s -m 5 ifconfig.me || echo "本机IP")
+echo ""
+echo "✅ 面板已启动：http://$ip:25800 （登录名和密码见上方或 config.json）"
+echo "⚠ 记得在云厂商防火墙/安全组放行 25800 端口"
+echo "下一步在本机给每台被监控服务器建档：bash setup.sh add oracle-ram 甲骨文-RAM"
+install_shortcut
+}
+
+do_agent() {
+need_root
+local url="${1:-}" token="${2:-}"
+if test -z "$url" && test -f "$DEST_PANEL/config.json"; then
+local yn=""
+ask "检测到本机装有面板，要给本机面板里的一台服务器装 Agent 吗？选 y 自动带入 Token（推荐）；选 N 要自己填面板地址和 Token（或走自动绑定）。(y/N)：" yn
+case "$yn" in
+y|Y)
+local sid=""
+sid=$(pick_server)
+if test -n "$sid"; then
+url="http://127.0.0.1:25800"
+token=$(python3 -c "import json,sys; c=json.load(open('$DEST_PANEL/config.json')); print([s.get('token','') for s in c.get('servers',[]) if s.get('id')==sys.argv[1]][0])" "$sid" 2>/dev/null)
+test -n "$token" && echo "已自动带入 $sid 的 Token，不用复制粘贴"
+fi
+;;
+esac
+fi
+test -z "$url" && ask "面板地址（如 https://mypanel.corg.cc.cd 或 http://1.2.3.4:25800）：" url
+if test -z "$url"; then
+echo "面板地址不能为空" >&2
+exit 1
+fi
+if test -z "$token"; then
+ask "这台机的 Token（回车 = 自动绑定模式，不用粘贴，去面板批准即可）：" token
+fi
+if command -v apt-get >/dev/null 2>&1; then
+apt-get update -qq >/dev/null 2>&1 || true
+apt-get install -y -qq curl iputils-ping iproute2 vnstat >/dev/null 2>&1 || true
+systemctl enable --now vnstat >/dev/null 2>&1 || true
+fi
+write_agent_sh "$DEST_AGENT"
+cat > "$DEST_AGENT/agent.conf" <<CONFEOF
+PANEL_URL=$url
+TOKEN=$token
+INTERVAL=60
+AUTO_UPDATE=1
+PING_TARGETS="电信|202.102.134.68,联通|210.21.196.6,移动|211.136.192.6"
+CONFEOF
+cat > /etc/systemd/system/corg-agent.service <<'SVCEOF'
+[Unit]
+Description=Corg Panel Agent (metrics reporter, outbound only)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env bash /opt/corg-agent/agent.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+SVCEOF
+systemctl daemon-reload
+systemctl enable corg-agent
+systemctl restart corg-agent
+if test -n "$token"; then
+echo "✅ Agent 已启动，60 秒内刷新面板应该能看到这台机上线（systemctl status corg-agent 可查状态）"
+else
+echo "✅ Agent 已启动（自动绑定模式）：去面板机运行 setup.sh，在「服务器管理 → 待绑定的 Agent」里批准这台机，它会自动领到 Token 开始上报，全程不用粘贴"
+fi
+install_shortcut
+}
+
+do_add() {
+need_root
+need_panel || return
+local id="${1:-}" name="${2:-}" cc="${3:-}" gb="${4:-}" mode="${5:-}" rd="${6:-}" exp="${7:-}"
+test -z "$id" && ask "服务器 ID（英文，如 oracle-ram）：" id
+test -z "$name" && ask "显示名称（如 甲骨文-RAM）：" name
+test -z "$cc" && ask "国家代码（两位，如 US/JP/CN，留空则由 Agent 自动识别）：" cc
+test -z "$gb" && ask "流量上限（GB，如 2048 是 2T，10240 是 10T；回车=0 不设上限）：" gb
+test -z "$gb" && gb="0"
+if test -z "$mode"; then
+echo "计费方式：1) 仅出站（甲骨文这种）  2) 双向（入+出合计）"
+ask "输入数字（回车=1）：" mode
+fi
+case "$mode" in
+2|both) mode="both";;
+*) mode="tx";;
+esac
+test -z "$rd" && ask "每月几号重置流量？（1-28，回车=1号）：" rd
+test -z "$rd" && rd="1"
+test -z "$exp" && ask "到期日（格式 2027-11-18，到期前会自动提醒；回车跳过）：" exp
+cd "$DEST_PANEL" && python3 panel.py add-server "$id" "$name" "$cc" "$gb" "$mode" "$rd" "$exp"
+}
+
+do_quota() {
+need_root
+cd "$DEST_PANEL" || return
+if test -n "${1:-}"; then
+python3 panel.py set-quota "$1" "$2" "$3"
+return
+fi
+while true; do
+echo "当前服务器（数字选机）："
+python3 panel.py list | awk -F'|' '{gsub(/^ +| +$/, "", $1); gsub(/^ +| +$/, "", $2); printf "  %d) %s (%s)\n", NR, $1, $2}'
+local n="" sid=""
+ask "输入序号（直接回车结束）：" n
+test -z "$n" && break
+sid=$(python3 panel.py list | awk -F'|' -v n="$n" 'NR==n {gsub(/^ +| +$/, "", $1); print $1}')
+if test -z "$sid"; then
+echo "没有这个序号，重新选"
+continue
+fi
+local gb=""
+ask "$sid 的流量上限（GB，如 2048 是 2T，10240 是 10T）：" gb
+test -z "$gb" && continue
+local mc="" mode="tx"
+echo "计费方式：1) 仅出站（甲骨文这种）  2) 双向（入+出合计）"
+ask "输入数字（回车=1）：" mc
+test "$mc" = "2" && mode="both"
+python3 panel.py set-quota "$sid" "$gb" "$mode"
+local rd=""
+ask "每月几号重置流量？（1-28，回车跳过不改）：" rd
+test -n "$rd" && python3 panel.py set-reset "$sid" "$rd"
+echo "现在的状态："
+python3 panel.py list
+done
+}
+
+do_del() {
+need_root
+local id="${1:-}"
+cd "$DEST_PANEL" || return
+if test -n "$id"; then
+local yn=""
+ask "确认删除 $id？它的历史流量记录也会清掉（y/N）：" yn
+case "$yn" in
+y|Y) python3 panel.py remove-server "$id";;
+*) echo "已取消";;
+esac
+return
+fi
+while true; do
+echo "当前服务器（数字选机）："
+python3 panel.py list | awk -F'|' '{gsub(/^ +| +$/, "", $1); gsub(/^ +| +$/, "", $2); printf "  %d) %s (%s)\n", NR, $1, $2}'
+local n="" sid=""
+ask "输入要删除的序号（直接回车结束）：" n
+test -z "$n" && break
+sid=$(python3 panel.py list | awk -F'|' -v n="$n" 'NR==n {gsub(/^ +| +$/, "", $1); print $1}')
+if test -z "$sid"; then
+echo "没有这个序号，重新选"
+continue
+fi
+local yn=""
+ask "确认删除 $sid？它的历史流量记录也会清掉（y/N）：" yn
+case "$yn" in
+y|Y) python3 panel.py remove-server "$sid"; echo "提醒：记得去那台机上用菜单 4 把 Agent 也卸载掉";;
+*) echo "已取消";;
+esac
+done
+}
+
+do_alerts() {
+need_root
+need_panel || return
+cd "$DEST_PANEL" || return
+while true; do
+echo "提醒推送设置（流量快用完、服务器离线时通知你）："
+python3 panel.py alerts
+echo "  1) 设置 Telegram"
+echo "  2) 设置微信（ServerChan）"
+echo "  3) 设置 Webhook"
+echo "  4) 发送一条测试提醒"
+echo "  5) 打开 / 关闭提醒总开关"
+echo "  0) 返回主菜单"
+local c=""
+ask "输入数字：" c
+case "$c" in
+1)
+local tk="" cid=""
+ask "Telegram Bot Token（找 @BotFather 建机器人拿到）：" tk
+ask "Chat ID（你和机器人的聊天 ID）：" cid
+if test -n "$tk" && test -n "$cid"; then
+python3 panel.py set-alert telegram "$tk" "$cid"
+else
+echo "没填完整，未设置"
+fi
+;;
+2)
+local sk=""
+ask "ServerChan SendKey（在 sct.ftqq.com 登录后获取，推送到微信）：" sk
+if test -n "$sk"; then
+python3 panel.py set-alert serverchan "$sk"
+else
+echo "没填，未设置"
+fi
+;;
+3)
+local url=""
+ask "Webhook URL：" url
+if test -n "$url"; then
+python3 panel.py set-alert webhook "$url"
+else
+echo "没填，未设置"
+fi
+;;
+4) python3 panel.py test-alert;;
+5)
+local sw=""
+ask "输入 on 打开 / off 关闭：" sw
+case "$sw" in
+on) python3 panel.py set-alert on;;
+off) python3 panel.py set-alert off;;
+*) echo "没改";;
+esac
+;;
+*) break;;
+esac
+done
+}
+
+do_list() {
+need_root
+cd "$DEST_PANEL" || return
+python3 panel.py list
+local x=""
+ask "按回车返回主菜单：" x
+}
+
+do_login() {
+need_root
+need_panel || return
+cd "$DEST_PANEL" || return
+python3 panel.py login-info
+local nu="" p1="" p2=""
+ask "输入新的登录名（回车 = 不改登录名，只改密码）：" nu
+ask_secret "输入新密码（不显示，至少 6 位；直接回车取消）：" p1
+if test -z "$p1"; then
+echo "已取消，登录名和密码都没改"
+return
+fi
+ask_secret "再输一遍新密码确认：" p2
+if test "$p1" != "$p2"; then
+echo "两次输入的密码不一致，没改"
+return
+fi
+if test -z "$nu"; then
+nu="-"
+fi
+python3 panel.py set-login "$nu" "$p1"
+}
+
+do_title() {
+need_root
+cd "$DEST_PANEL" || return
+python3 panel.py appearance
+local nm=""
+ask "输入新的左上角名称（回车取消）：" nm
+test -n "$nm" && python3 panel.py set-title "$nm"
+}
+
+do_bg() {
+need_root
+cd "$DEST_PANEL" || return
+python3 panel.py appearance
+echo "选背景颜色（面板是浅色界面，深色背景会看不清字）："
+echo "  1) 默认浅灰蓝 #eef1f4"
+echo "  2) 纯白 #ffffff"
+echo "  3) 米白 #f7f3ea"
+echo "  4) 浅蓝 #e3ecf7"
+echo "  5) 浅绿 #e6f2e8"
+echo "  6) 浅紫 #ece7f5"
+echo "  7) 自定义（自己输十六进制颜色）"
+echo "  0) 返回"
+local c="" col=""
+ask "输入数字：" c
+case "$c" in
+1) col="#eef1f4";;
+2) col="#ffffff";;
+3) col="#f7f3ea";;
+4) col="#e3ecf7";;
+5) col="#e6f2e8";;
+6) col="#ece7f5";;
+7) ask "输入颜色值（#开头，如 #ffd9d9）：" col;;
+*) return;;
+esac
+test -n "$col" && python3 panel.py set-bg "$col"
+}
+
+pick_server() {
+cd "$DEST_PANEL" || return
+python3 panel.py list | awk -F'|' '{printf "  %d) %s（%s）\n", NR, $1, $2}' > /dev/tty
+local n=""
+ask "输入序号：" n
+case "$n" in
+*[!0-9]*|"") return;;
+esac
+python3 panel.py list | sed -n "${n}p" | cut -d'|' -f1 | sed 's/^ *//; s/ *$//'
+}
+
+do_expire() {
+need_root
+cd "$DEST_PANEL" || return
+echo "现在面板里的服务器："
+local sid=""
+sid=$(pick_server)
+test -z "$sid" && return
+local d=""
+ask "到期日（格式 2027-11-18，回车跳过，输 clear 清除）：" d
+test -z "$d" && return
+python3 panel.py set-expire "$sid" "$d"
+}
+
+do_country() {
+need_root
+cd "$DEST_PANEL" || return
+echo "现在面板里的服务器："
+local sid=""
+sid=$(pick_server)
+test -z "$sid" && return
+local cc=""
+ask "国家代码（两个英文字母，如 us、cn、jp；输 clear 清除，恢复自动识别）：" cc
+test -z "$cc" && return
+python3 panel.py set-country "$sid" "$cc"
+}
+
+do_offset() {
+need_root
+cd "$DEST_PANEL" || return
+echo "现在面板里的服务器："
+local sid=""
+sid=$(pick_server)
+test -z "$sid" && return
+local gb=""
+ask "服务商控制台显示的本月已用流量（GB，如 85.84；填 0 清除）：" gb
+test -z "$gb" && return
+python3 panel.py set-offset "$sid" "$gb"
+}
+
+do_reset() {
+need_root
+cd "$DEST_PANEL" || return
+echo "现在面板里的服务器："
+local sid=""
+sid=$(pick_server)
+test -z "$sid" && return
+local day=""
+ask "服务商每月几号重置流量（1-28，如周期每月 25 号重置就填 25）：" day
+test -z "$day" && return
+python3 panel.py set-reset "$sid" "$day"
+}
+
+do_pair() {
+need_root
+cd "$DEST_PANEL" || return
+while true; do
+local lst=""
+lst=$(python3 panel.py pair-list)
+case "$lst" in
+*没有等待绑定*) echo "$lst"; return;;
+esac
+echo "等待绑定的 Agent："
+printf '%s\n' "$lst" | awk '{printf "  %d) %s\n", NR, $0}'
+local n=""
+ask "输入要处理的序号（回车返回）：" n
+test -z "$n" && return
+local aid=""
+aid=$(printf '%s\n' "$lst" | sed -n "${n}p" | cut -d'|' -f1 | tr -d ' ')
+test -z "$aid" && return
+local how=""
+ask "1) 新建服务器档案并绑定  2) 绑到已有服务器  3) 拒绝（删掉这条）  回车取消：" how
+case "$how" in
+1)
+echo "提醒：如果这台机已用菜单 2 建过档案，在下面 ID 处直接回车返回，改选 2) 绑到已有服务器，否则会出现两条一样的记录"
+local nid="" nm="" gb="" m="" rd="" mode="tx"
+ask "新服务器 ID（英文小写，如 oracle）：" nid
+test -z "$nid" && continue
+ask "显示名称（如 甲骨文）：" nm
+ask "流量上限 GB（回车=0 不设上限）：" gb
+ask "计费方式 1=仅出站 2=双向（回车=1）：" m
+test "$m" = "2" && mode="both"
+ask "每月几号重置（回车=1）：" rd
+python3 panel.py add-server "$nid" "${nm:-$nid}" "" "${gb:-0}" "$mode" "${rd:-1}"
+python3 panel.py pair-approve "$aid" "$nid"
+;;
+2)
+local sid=""
+sid=$(pick_server)
+test -n "$sid" && python3 panel.py pair-approve "$aid" "$sid"
+;;
+3) python3 panel.py pair-reject "$aid";;
+*) ;;
+esac
+done
+}
+
+do_servers() {
+need_panel || return
+while true; do
+echo "服务器管理："
+echo "  1) 查看所有服务器"
+echo "  2) 设置流量上限"
+echo "  3) 设置到期日"
+echo "  4) 待绑定的 Agent（自动绑定批准）"
+echo "  5) 删除一台服务器"
+echo "  6) 设置国家代码（国旗）"
+echo "  7) 设置本月已用流量（和服务商控制台对齐）"
+echo "  8) 设置流量重置日（对齐服务商周期）"
+echo "  9) 限速设置（流量限速 / 断流保护）"
+echo "  10) 修改服务器名称"
+echo "  0) 返回主菜单"
+local c=""
+ask "输入数字：" c
+case "$c" in
+1) do_list;;
+2) do_quota;;
+3) do_expire;;
+4) do_pair;;
+5) do_del;;
+6) do_country;;
+7) do_offset;;
+8) do_reset;;
+9) do_throttle;;
+10) do_rename;;
+*) return;;
+esac
+done
+}
+
+do_throttle() {
+need_root
+cd "$DEST_PANEL" || return
+echo "现在面板里的服务器："
+local sid=""
+sid=$(pick_server)
+test -z "$sid" && return
+while true; do
+echo "限速设置（$sid）："
+python3 panel.py throttle-status "$sid"
+echo "说明：只限出站；断流时只保 SSH、DNS 和回面板的流量；每月重置日自动解除；"
+echo "      服务器上也可运行 bash /opt/corg-agent/agent.sh unthrottle 手动解除。"
+echo "  1) 启用/关闭限速（默认关闭）"
+echo "  2) 限速触发百分比"
+echo "  3) 限速值（Mbps）"
+echo "  4) 启用/关闭断流（默认关闭）"
+echo "  5) 断流触发百分比"
+echo "  6) 立即解除限速/断流"
+echo "  0) 返回上级菜单"
+local c=""
+ask "输入数字：" c
+case "$c" in
+1) local v=""; ask "限速：输入 on 启用 / off 关闭：" v; test -n "$v" && python3 panel.py set-throttle "$sid" enabled "$v";;
+2) local v=""; ask "限速触发百分比（1-99，到这个百分比就开始限速）：" v; test -n "$v" && python3 panel.py set-throttle "$sid" pct "$v";;
+3) local v=""; ask "限速值（Mbps，如 5）：" v; test -n "$v" && python3 panel.py set-throttle "$sid" mbps "$v";;
+4) local v=""; ask "断流：输入 on 启用 / off 关闭：" v; test -n "$v" && python3 panel.py set-throttle "$sid" cutoff_enabled "$v";;
+5) local v=""; ask "断流触发百分比（1-99，到这个百分比就只保 SSH 和面板）：" v; test -n "$v" && python3 panel.py set-throttle "$sid" cutoff_pct "$v";;
+6) python3 panel.py unthrottle "$sid";;
+0) return;;
+*) return;;
+esac
+done
+}
+
+do_rename() {
+need_root
+cd "$DEST_PANEL" || return
+echo "现在面板里的服务器："
+local sid=""
+sid=$(pick_server)
+test -z "$sid" && return
+local nm=""
+ask "新的服务器名称（最多 40 个字，直接回车取消）：" nm
+test -z "$nm" && return
+python3 panel.py set-name "$sid" "$nm"
+}
+
+do_looks() {
+need_panel || return
+while true; do
+echo "面板外观设置："
+echo "  1) 修改左上角名称"
+echo "  2) 修改背景颜色"
+echo "  0) 返回主菜单"
+local c=""
+ask "输入数字：" c
+case "$c" in
+1) do_title;;
+2) do_bg;;
+*) return;;
+esac
+done
+}
+
+do_update() {
+need_panel || return
+while true; do
+echo "自动更新设置（仓库一更新，所有服务器自动同步，不用手动粘命令）："
+cd "$DEST_PANEL" && python3 panel.py github-status
+echo "GitHub 里 Webhook 地址填：https://你的面板域名/api/webhook/github（只选 push 事件）"
+echo "  1) 设置 GitHub 只读 token（私有仓库用，只放面板机，agent 不用）"
+echo "  2) 设置 Webhook 密钥（和 GitHub 里填的同一个）"
+echo "  3) 设置仓库（默认 caoj8898-tech/corg-panel）"
+echo "  4) 现在手动同步一次（立即从仓库拉新版，不用等推送）"
+echo "  0) 返回主菜单"
+local c=""
+ask "输入数字：" c
+case "$c" in
+1) local t=""; ask_secret "粘贴 GitHub 只读 token（回车 = 清除）：" t; cd "$DEST_PANEL" && python3 panel.py set-github-token "$t";;
+2) local s=""; ask_secret "设置 Webhook 密钥（回车 = 清除）：" s; cd "$DEST_PANEL" && python3 panel.py set-webhook-secret "$s";;
+3) local r=""; ask "仓库（格式：用户名/仓库名）：" r; cd "$DEST_PANEL" && python3 panel.py set-github-repo "$r";;
+4) echo "开始同步…"; bash "$DEST_PANEL/updater.sh"; echo "同步结束，上面看结果。";;
+*) return;;
+esac
+done
+}
+
+do_export() {
+need_root
+local f="/opt/corg-panel-backup-$(date +%Y-%m-%d_%H%M%S).tar.gz"
+if tar -czf "$f" -C /opt corg-panel 2>/dev/null; then
+echo "✅ 备份已导出：$f"
+echo "导出日期：$(date +%Y-%m-%d)，大小：$(du -h "$f" | cut -f1)"
+echo "里面是面板的全部配置和历史数据。把这个文件再存一份到别的地方（网盘、自己电脑），才算真备份。"
+else
+echo "导出失败，请确认 /opt/corg-panel 存在" >&2
+fi
+local x=""
+ask "按回车返回：" x
+}
+
+do_restore() {
+need_root
+local files=()
+local f=""
+for f in /opt/corg-panel-backup-*.tar.gz; do
+test -f "$f" && files+=("$f")
+done
+if test ${#files[@]} -eq 0; then
+echo "在 /opt/ 下没找到备份文件（文件名像 corg-panel-backup-2026-11-18_154743.tar.gz）"
+echo "先把备份文件传到这台机的 /opt/ 目录下，再来恢复。"
+local x=""
+ask "按回车返回：" x
+return
+fi
+echo "找到这些备份文件："
+local i=1
+for f in "${files[@]}"; do
+echo "  $i) $f（大小 $(du -h "$f" | cut -f1)）"
+i=$((i+1))
+done
+local n=""
+ask "输入要恢复的序号（回车取消）：" n
+case "$n" in
+*[!0-9]*|"") return;;
+esac
+local target="${files[$((n-1))]}"
+test -z "$target" && return
+if ! tar -tzf "$target" 2>/dev/null | grep -q "corg-panel/config.json"; then
+echo "这个文件不像面板备份（里面没有 corg-panel/config.json），已取消" >&2
+return
+fi
+echo "⚠️ 恢复会把面板现在的数据（服务器档案、历史流量、提醒设置）全部换成这个备份里的状态：$target"
+local yn=""
+ask "确定恢复吗？(y/N)：" yn
+case "$yn" in
+y|Y) ;;
+*) echo "已取消"; return;;
+esac
+echo "先自动备份一份当前数据（恢复错了还能退回来）…"
+tar -czf "/opt/corg-panel-backup-$(date +%Y-%m-%d_%H%M%S)-before-restore.tar.gz" -C /opt corg-panel 2>/dev/null
+systemctl stop corg-panel 2>/dev/null
+tar -xzf "$target" -C /opt
+systemctl start corg-panel 2>/dev/null
+sleep 1
+if systemctl is-active --quiet corg-panel 2>/dev/null; then
+echo "✅ 恢复完成，面板已重新启动，刷新网页看看数据对不对"
+else
+echo "⚠️ 文件已恢复，但面板服务没起来：运行 systemctl status corg-panel 看一下；实在不行就把刚才自动备份的 before-restore 文件再恢复回来" >&2
+fi
+local x=""
+ask "按回车返回：" x
+}
+
+do_backup_menu() {
+need_panel || return
+while true; do
+echo "数据备份与恢复："
+echo "  1) 导出备份（把面板数据打包成一个文件，文件名带日期）"
+echo "  2) 从备份文件恢复"
+echo "  0) 返回主菜单"
+local c=""
+ask "输入数字：" c
+case "$c" in
+1) do_export;;
+2) do_restore;;
+*) return;;
+esac
+done
+}
+
+do_tunnel() {
+need_root
+need_panel || return
+echo "把面板绑定到一个 Cloudflare 隧道域名：绑完用 https://域名 就能打开面板，不用记 IP，也不用暴露端口。"
+echo "前提：先在 Cloudflare Zero Trust 后台建好隧道，并给这个域名加好路由（公共主机名 → 服务 http://localhost:25800），拿到隧道 Token 再回来填。"
+local domain="${1:-}" token=""
+test -z "$domain" && ask "隧道域名（如 mypanel.corg.cc.cd）：" domain
+test -z "$domain" && return
+ask_secret "粘贴隧道 Token（输入不显示，粘完按回车）：" token
+if test -z "$token"; then
+echo "Token 不能为空" >&2
+return
+fi
+if ! command -v cloudflared >/dev/null 2>&1; then
+echo "正在安装 cloudflared…"
+local arch="amd64"
+case "$(uname -m)" in
+aarch64|arm64) arch="arm64";;
+esac
+if ! curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$arch.deb" -o /tmp/cloudflared.deb; then
+echo "下载 cloudflared 失败，检查这台机的网络" >&2
+return
+fi
+dpkg -i /tmp/cloudflared.deb >/dev/null 2>&1 || apt-get install -f -y >/dev/null 2>&1
+rm -f /tmp/cloudflared.deb
+fi
+if ! command -v cloudflared >/dev/null 2>&1; then
+echo "cloudflared 安装失败" >&2
+return
+fi
+systemctl stop corg-tunnel 2>/dev/null || true
+local cfbin=""
+cfbin=$(command -v cloudflared)
+cat > /etc/systemd/system/corg-tunnel.service <<SVCEOF
+[Unit]
+Description=Corg Panel Cloudflare Tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$cfbin --no-autoupdate tunnel run --token $token
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+SVCEOF
+token=""
+systemctl daemon-reload || true
+systemctl enable corg-tunnel >/dev/null 2>&1 || true
+systemctl restart corg-tunnel || true
+sleep 3
+if ! systemctl is-active --quiet corg-tunnel; then
+echo "⚠️ 隧道服务没启动起来，运行 systemctl status corg-tunnel 看一下" >&2
+return
+fi
+echo "✅ 隧道服务已启动，正在验证域名能不能打开面板…"
+local code=""
+code=$(curl -s -o /dev/null -w "%{http_code}" -m 15 "https://$domain/" 2>/dev/null)
+case "$code" in
+401|200|301|302|307|308)
+echo "✅ 绑定并激活成功！现在打开 https://$domain 就是你的面板（如果先弹登录框，那是面板密码，正常）"
+;;
+000)
+echo "⚠️ 隧道服务在跑，但域名暂时访问不到：多半是 Cloudflare 后台还没给这个域名加路由（公共主机名 → http://localhost:25800），加上后等一分钟再刷新" >&2
+;;
+*)
+echo "⚠️ 隧道已连上，但域名返回状态 $code：检查 Cloudflare 后台路由是否指向 http://localhost:25800、以及面板服务是否在运行" >&2
+;;
+esac
+local x=""
+ask "按回车返回主菜单：" x
+}
+
+do_extract() {
+local dir="${1:-./corg-panel-src}"
+write_panel_py "$dir"
+write_agent_sh "$dir"
+write_updater_sh "$dir"
+echo "已解出到 $dir（panel.py / agent.sh / updater.sh）"
+}
+
+uninstall_agent() {
+need_root
+systemctl stop corg-agent 2>/dev/null || true
+systemctl disable corg-agent 2>/dev/null || true
+rm -f /etc/systemd/system/corg-agent.service
+systemctl daemon-reload 2>/dev/null || true
+rm -rf "$DEST_AGENT"
+echo "✔ Agent 已卸载：服务已停用并删除，$DEST_AGENT 已清空"
+}
+
+uninstall_panel() {
+need_root
+local purge="${1:-keep}"
+systemctl stop corg-panel 2>/dev/null || true
+systemctl disable corg-panel 2>/dev/null || true
+rm -f /etc/systemd/system/corg-panel.service
+systemctl daemon-reload 2>/dev/null || true
+if test "$purge" = "purge"; then
+rm -rf "$DEST_PANEL"
+echo "✔ 面板已卸载：服务已删除，$DEST_PANEL（配置和历史数据）已一并删除"
+else
+echo "✔ 面板已卸载：服务已停用并删除；程序和数据保留在 $DEST_PANEL，重装面板即可恢复"
+fi
+}
+
+uninstall_all() {
+local purge="${1:-keep}"
+uninstall_agent
+uninstall_panel "$purge"
+echo "✔ 已全部卸载：本机的 Agent 和面板都移除了（其他机器上的 Agent 不受影响，要在各自机器上卸）"
+}
+
+do_uninstall() {
+echo "卸载本机的 Corg Panel 组件："
+echo "  1) 卸载 Agent（采集端）"
+echo "  2) 卸载面板（保留数据，重装可恢复）"
+echo "  3) 卸载面板（连数据一起删，彻底清除）"
+echo "  4) 全部卸载：Agent + 面板（保留面板数据）"
+echo "  5) 全部卸载：Agent + 面板（连数据一起删，彻底清除）"
+echo "  0) 取消"
+local c=""
+ask "输入数字：" c
+case "$c" in
+1) uninstall_agent;;
+2) uninstall_panel keep;;
+3) uninstall_panel purge;;
+4) uninstall_all keep;;
+5) uninstall_all purge;;
+*) echo "已取消";;
+esac
+}
+
+menu() {
+echo "Corg Panel 一键安装（版本 20261118.19）"
+echo "  1) 在本机安装面板（主控）"
+echo "  2) 给面板添加一台服务器（在面板机上运行）"
+echo "  3) 在本机安装采集端（Agent）"
+echo "  4) 服务器管理（子菜单：在面板机上运行）"
+echo "  5) 提醒推送设置（子菜单：在面板机上运行）"
+echo "  6) 面板外观设置（子菜单：在面板机上运行）"
+echo "  7) 数据备份与恢复（子菜单：在面板机上运行）"
+echo "  8) 卸载（Agent / 面板）"
+echo "  9) 绑定域名隧道（Cloudflare：在面板机上运行）"
+echo "  10) 修改面板登录名和密码（在面板机上运行）"
+echo "  11) 自动更新设置（仓库同步：在面板机上运行）"
+echo "  0) 退出"
+local choice=""
+ask "输入数字：" choice
+case "$choice" in
+1) do_panel; return 1;;
+2) do_add; return 0;;
+3) do_agent; return 1;;
+4) do_servers; return 0;;
+5) do_alerts; return 0;;
+6) do_looks; return 0;;
+7) do_backup_menu; return 0;;
+8) do_uninstall; return 1;;
+9) do_tunnel; return 0;;
+10) do_login; return 0;;
+11) do_update; return 0;;
+*) echo "已退出"; return 1;;
+esac
+}
+
+if test -f "$0"; then
+  if test "$0" != "/usr/local/bin/corg"; then
+    cp "$0" /usr/local/bin/corg 2>/dev/null || true
+    chmod +x /usr/local/bin/corg 2>/dev/null || true
+  fi
+fi
+
+case "${1:-menu}" in
+panel) do_panel;;
+agent) do_agent "${2:-}" "${3:-}";;
+add) do_add "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" "${8:-}";;
+list) cd "$DEST_PANEL" && python3 panel.py list;;
+quota) do_quota "${2:-}" "${3:-}" "${4:-}";;
+del) do_del "${2:-}";;
+alerts) do_alerts;;
+title) do_title;;
+bg) do_bg;;
+login) do_login;;
+update) do_update;;
+servers) do_servers;;
+looks) do_looks;;
+backup) do_backup_menu;;
+export) do_export;;
+restore) do_restore;;
+tunnel) do_tunnel "${2:-}";;
+expire) do_expire;;
+pair) do_pair;;
+uninstall) do_uninstall;;
+uninstall-agent) uninstall_agent;;
+uninstall-panel) uninstall_panel keep;;
+uninstall-panel-purge) uninstall_panel purge;;
+uninstall-all) uninstall_all keep;;
+uninstall-all-purge) uninstall_all purge;;
+extract) do_extract "${2:-}";;
+*) while true; do menu || break; echo "—— 返回主菜单 ——"; done;;
+esac
