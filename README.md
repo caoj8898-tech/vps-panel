@@ -1,4 +1,6 @@
-# Corg Panel —— 定制服务器监控面板
+# VPS Panel —— 定制服务器监控面板
+
+> v20261118.20：由 corg-panel 改名而来（仓库、路径、服务名、命令、域名一并改成 vps-panel / `vps` / `vpspanel.corg.cc.cd`），功能不变。
 
 照着参考图做的卡片式面板：CPU/内存/磁盘进度条、实时上下行速率、负载、TCP 连接数、
 月流量（可配仅出站/入站/双向）+ 配额 + 重置倒计时、三网延迟（电信/联通/移动）、24 小时 SLA 小格子。
@@ -27,15 +29,15 @@ bash install-panel.sh
 然后在云厂商防火墙/安全组**放行 25800 端口**，浏览器打开 `http://主控机IP:25800` 登录。
 已经装过、想改登录名/密码的，用主菜单 **10**（见下文），不用重装。
 
-**快捷命令**：用 setup.sh 装面板或装 Agent 时，脚本会顺手把自己装成系统命令 `corg`。
-以后在这台机上任何目录输 `corg` 就能调出菜单，不用再找 setup.sh 在哪。
-不要了就删掉：`rm -f /usr/local/bin/corg`。已经装好的机器手动补一条也行：
-`cp setup.sh /usr/local/bin/corg && chmod +x /usr/local/bin/corg`
+**快捷命令**：用 setup.sh 装面板或装 Agent 时，脚本会顺手把自己装成系统命令 `vps`。
+以后在这台机上任何目录输 `vps` 就能调出菜单，不用再找 setup.sh 在哪。
+不要了就删掉：`rm -f /usr/local/bin/vps`。已经装好的机器手动补一条也行：
+`cp setup.sh /usr/local/bin/vps && chmod +x /usr/local/bin/vps`
 
 **改面板登录名/密码**：主菜单 **10**（输新登录名、新密码输两遍确认，密码输入时不显示），
 或命令 `python3 panel.py set-login 新登录名 新密码`（登录名写 `-` 表示不改、只换密码）。
 改完自动生效、不用重启，浏览器会要求用新登录名和密码重新登录。忘了密码就看
-`/opt/corg-panel/config.json` 里的 `dashboard_password`。
+`/opt/vps-panel/config.json` 里的 `dashboard_password`。
 
 ### 第 2 步：给每台被监控的服务器建档
 
@@ -44,7 +46,7 @@ bash install-panel.sh
 也可以用命令行（后面的参数可省略，省略就是上限 0、仅出站、1 号重置、无到期日）：
 
 ```bash
-cd /opt/corg-panel
+cd /opt/vps-panel
 python3 panel.py add-server oracle-ram 甲骨文-RAM us 10240 tx 1 2027-11-18
 python3 panel.py add-server oracle-amd 甲骨文-AMD
 ```
@@ -73,7 +75,7 @@ bash install-agent.sh http://主控机IP:25800
 
 绑好后用 `https://你的域名` 就能打开面板，不用记 IP、不用暴露 25800 端口，面板换到哪台机就把隧道绑到哪台。
 
-1. 先在 Cloudflare Zero Trust 后台建一条隧道，并给域名加路由：公共主机名（如 `mypanel.corg.cc.cd`）→ 服务 `http://localhost:25800`，拿到隧道 Token
+1. 先在 Cloudflare Zero Trust 后台建一条隧道，并给域名加路由：公共主机名（如 `vpspanel.corg.cc.cd`）→ 服务 `http://localhost:25800`，拿到隧道 Token
 2. 在面板机运行 `bash setup.sh` 选 **9（绑定域名隧道）**，输入域名、粘贴 Token（输入时不显示，这是故意的）
 3. 脚本自动完成：安装 cloudflared → 注册隧道服务并开机自启 → 验证域名能打开面板。机器上已有旧隧道服务时，会先移除旧绑定再绑新的
 
@@ -84,7 +86,7 @@ bash install-agent.sh http://主控机IP:25800
 推荐用菜单：主控机运行 `bash setup.sh` 选 **4（服务器管理子菜单）**，里面有查看、流量上限、到期日、待绑定批准、删除，全是选序号操作。也可以用命令（效果一样）：
 
 ```bash
-cd /opt/corg-panel
+cd /opt/vps-panel
 python3 panel.py list                                  # 看每台的 id 和当前设置
 python3 panel.py set-quota oracle-ram 10240 tx         # 只改这一台：上限 10240 GB，仅出站
 python3 panel.py set-quota dedirock-la 2048 both       # 只改这一台：上限 2048 GB，双向
@@ -103,7 +105,7 @@ python3 panel.py remove-server oracle-ram              # 删掉这一台（连�
 
 ### 改名字、国旗、标签、重置日：编辑配置文件
 
-编辑主控机上的 `/opt/corg-panel/config.json`，每台服务器一段，例如：
+编辑主控机上的 `/opt/vps-panel/config.json`，每台服务器一段，例如：
 
 ```json
 {
@@ -127,13 +129,13 @@ python3 panel.py remove-server oracle-ram              # 删掉这一台（连�
 - 改完自动生效，不用重启面板（面板会自己重读配置）
 - 面板左上角名称和网页背景颜色：用 `bash setup.sh` 主菜单 **6（面板外观设置）** 改，或命令 `python3 panel.py set-title 新名称` / `python3 panel.py set-bg #e3ecf7`（存配置项 `site_title` / `bg_color`，刷新网页即生效）
 
-三网延迟的目标地址在每台 Agent 的 `/opt/corg-agent/agent.conf` 里（`PING_TARGETS`），
+三网延迟的目标地址在每台 Agent 的 `/opt/vps-agent/agent.conf` 里（`PING_TARGETS`），
 默认是电信 202.102.134.68 / 联通 210.21.196.6 / 移动 211.136.192.6，想换本地线路改 IP 即可，
-改完 `systemctl restart corg-agent`。
+改完 `systemctl restart vps-agent`。
 
 ## 安全建议
 
-- 面板密码是安装时随机生成的，存在 `/opt/corg-panel/config.json` 里，别截图外传
+- 面板密码是安装时随机生成的，存在 `/opt/vps-panel/config.json` 里，别截图外传
 - 有域名的话，建议把面板套到 Cloudflare 后面（或只通过内网/隧道访问），不要长期裸奔 25800
 - Token 只在装 Agent 时用一次，不要发到任何聊天/截图里
 
@@ -150,11 +152,11 @@ python3 panel.py remove-server oracle-ram              # 删掉这一台（连�
 
 网页上还有：顶部总览条（在线几台、本月总流量、最近到期的一台）、卡片上的出口 IP 和到期标签。
 
-**推荐用菜单设置**：主控机运行 `bash setup.sh` 选 **5（提醒推送设置子菜单）**，分步设置 Telegram、微信（ServerChan）、Webhook，还能直接发测试提醒、开关总开关，全程不用敲命令。主菜单选 0 才退出，做完每件事自动回到主菜单，一次运行全办完。数据备份在主菜单 **7（数据备份与恢复子菜单）**：导出会把配置+数据库打包成一个文件，文件名自动带软件名和日期，如 `corg-panel-backup-2026-11-18_154743.tar.gz`，存在面板机的 /opt/ 下；恢复时在同一子菜单里选备份文件序号即可，恢复前会先自动备份一份当前数据，恢复错了能退回来。换机恢复：把备份文件放到新机的 /opt/，装好面板后用这个恢复功能选它。
+**推荐用菜单设置**：主控机运行 `bash setup.sh` 选 **5（提醒推送设置子菜单）**，分步设置 Telegram、微信（ServerChan）、Webhook，还能直接发测试提醒、开关总开关，全程不用敲命令。主菜单选 0 才退出，做完每件事自动回到主菜单，一次运行全办完。数据备份在主菜单 **7（数据备份与恢复子菜单）**：导出会把配置+数据库打包成一个文件，文件名自动带软件名和日期，如 `vps-panel-backup-2026-11-18_154743.tar.gz`，存在面板机的 /opt/ 下；恢复时在同一子菜单里选备份文件序号即可，恢复前会先自动备份一份当前数据，恢复错了能退回来。换机恢复：把备份文件放到新机的 /opt/，装好面板后用这个恢复功能选它。
 
 也可以用命令（效果一样）：`python3 panel.py alerts` 看当前设置（密钥打码）、`python3 panel.py set-alert telegram <bot_token> <chat_id>`、`python3 panel.py set-alert serverchan <SendKey>`、`python3 panel.py set-alert off` 关总开关、`python3 panel.py test-alert` 发测试提醒。
 
-通道配置最终存在 `/opt/corg-panel/config.json` 的 `alerts` 段里，改完自动生效，不用重启面板：
+通道配置最终存在 `/opt/vps-panel/config.json` 的 `alerts` 段里，改完自动生效，不用重启面板：
 
 - **Telegram**：找 @BotFather 发 `/newbot` 建个机器人拿到 `bot_token`；给机器人随便发一句话，
   再打开 `https://api.telegram.org/bot<你的token>/getUpdates`，里面的 `chat.id` 就是 `chat_id`
@@ -164,7 +166,7 @@ python3 panel.py remove-server oracle-ram              # 删掉这一台（连�
 配好后测一条：
 
 ```bash
-cd /opt/corg-panel && python3 panel.py test-alert
+cd /opt/vps-panel && python3 panel.py test-alert
 ```
 
 阈值和离线分钟数也能改：`traffic_thresholds`（如 `[70, 90]`）、`offline_minutes`（如 `10`）。

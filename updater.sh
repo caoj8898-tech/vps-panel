@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Corg Panel 自动更新器（Oracle 面板机专用）
+# VPS Panel 自动更新器（Oracle 面板机专用）
 # 由 GitHub webhook 触发（面板 _handle_github_webhook detached 启动），也可以手动跑。
 # 只做：从 GitHub 拉新文件 -> 校验 -> 备份 -> 替换 -> 重启 -> 健康检查 -> 失败回滚。
 # 面板本身不向任何服务器下命令；DediRock/CC 的 agent 是下次上报时自己从面板拉新版。
@@ -30,11 +30,11 @@ cfg_get() {
   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else ""))' "$CONFIG" "$1" "${2:-}" 2>/dev/null
 }
 
-REPO="$(cfg_get github_repo "caoj8898-tech/corg-panel")"
+REPO="$(cfg_get github_repo "caoj8898-tech/vps-panel")"
 BRANCH="$(cfg_get github_branch "main")"
 TOKEN="$(cfg_get github_token "")"
 PORT="$(cfg_get port "25800")"
-RAW_BASE="${CORG_GITHUB_RAW_BASE:-https://raw.githubusercontent.com}"
+RAW_BASE="${VPS_GITHUB_RAW_BASE:-${CORG_GITHUB_RAW_BASE:-https://raw.githubusercontent.com}}"
 
 log "自动更新开始：仓库 $REPO@$BRANCH，提交 ${COMMIT:-（未知）}"
 if [ -z "$REPO" ] || [ "${REPO#*/}" = "$REPO" ]; then
@@ -93,7 +93,7 @@ rm -rf "$TMPD"
 log "文件已替换，重启面板…"
 
 # 4) 重启面板 + 健康检查（/login 应返回 200），不行就回滚
-systemctl restart corg-panel 2>/dev/null
+systemctl restart vps-panel 2>/dev/null
 OK=0
 for i in $(seq 1 15); do
   sleep 1
@@ -103,19 +103,19 @@ done
 if [ "$OK" != "1" ]; then
   log "面板重启后不健康（/login 不是 200），回滚到备份并重启"
   cp -f "$DIR/panel.py.bak-$TS" "$DIR/panel.py" 2>/dev/null
-  systemctl restart corg-panel 2>/dev/null
+  systemctl restart vps-panel 2>/dev/null
   write_status failed "面板重启后不健康，已回滚到备份"
   exit 1
 fi
 log "面板已恢复（/login 200），更新 Oracle 本机 agent…"
 
 # 5) Oracle 本机 agent 也换新并重启（DediRock/CC 下次上报时自己从面板拉）
-AGENT_DIR="/opt/corg-agent"
+AGENT_DIR="/opt/vps-agent"
 if [ -d "$AGENT_DIR" ]; then
   cp -f "$AGENT_DIR/agent.sh" "$AGENT_DIR/agent.sh.bak-$TS" 2>/dev/null
   cp -f "$DIR/agent.sh" "$AGENT_DIR/agent.sh" 2>/dev/null
   chmod +x "$AGENT_DIR/agent.sh" 2>/dev/null
-  systemctl restart corg-agent 2>/dev/null
+  systemctl restart vps-agent 2>/dev/null
 fi
 
 write_status success ""

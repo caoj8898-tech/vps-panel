@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Corg Panel 采集端：在被监控的服务器上运行，只向面板上报数据，不监听任何端口，不接受任何指令。
-# 配置文件：/opt/corg-agent/agent.conf（PANEL_URL / TOKEN / INTERVAL / PING_TARGETS）
+# VPS Panel 采集端：在被监控的服务器上运行，只向面板上报数据，不监听任何端口，不接受任何指令。
+# 配置文件：/opt/vps-agent/agent.conf（PANEL_URL / TOKEN / INTERVAL / PING_TARGETS）
 set -u
 
-CONF="${CORG_AGENT_CONF:-/opt/corg-agent/agent.conf}"
+CONF="${VPS_AGENT_CONF:-${CORG_AGENT_CONF:-/opt/vps-agent/agent.conf}}"
 [ -f "$CONF" ] && . "$CONF"
 PANEL_URL="${PANEL_URL:-}"
 TOKEN="${TOKEN:-}"
@@ -295,6 +295,12 @@ clear_throttle() {
     tc qdisc del dev "$iface" root 2>/dev/null
   fi
   if command -v iptables >/dev/null 2>&1; then
+    iptables -D OUTPUT -j VPS_CUTOFF 2>/dev/null
+    iptables -F VPS_CUTOFF 2>/dev/null
+    iptables -X VPS_CUTOFF 2>/dev/null
+  fi
+  # 兼容旧版：改名前的链叫 CORG_CUTOFF，迁移时顺手清掉，免得旧链残留断流
+  if command -v iptables >/dev/null 2>&1; then
     iptables -D OUTPUT -j CORG_CUTOFF 2>/dev/null
     iptables -F CORG_CUTOFF 2>/dev/null
     iptables -X CORG_CUTOFF 2>/dev/null
@@ -322,18 +328,18 @@ apply_cutoff() {
   local iface=$1 ips ip
   command -v iptables >/dev/null 2>&1 || { echo "断流需要 iptables，未安装，跳过断流（上报不受影响）" >&2; return 1; }
   command -v tc >/dev/null 2>&1 && tc qdisc del dev "$iface" root 2>/dev/null
-  iptables -N CORG_CUTOFF 2>/dev/null || iptables -F CORG_CUTOFF 2>/dev/null
-  iptables -A CORG_CUTOFF -o lo -j ACCEPT
-  iptables -A CORG_CUTOFF -p tcp --sport 22 -j ACCEPT
-  iptables -A CORG_CUTOFF -p tcp --dport 22 -j ACCEPT
-  iptables -A CORG_CUTOFF -p udp --dport 53 -j ACCEPT
-  iptables -A CORG_CUTOFF -p tcp --dport 53 -j ACCEPT
+  iptables -N VPS_CUTOFF 2>/dev/null || iptables -F VPS_CUTOFF 2>/dev/null
+  iptables -A VPS_CUTOFF -o lo -j ACCEPT
+  iptables -A VPS_CUTOFF -p tcp --sport 22 -j ACCEPT
+  iptables -A VPS_CUTOFF -p tcp --dport 22 -j ACCEPT
+  iptables -A VPS_CUTOFF -p udp --dport 53 -j ACCEPT
+  iptables -A VPS_CUTOFF -p tcp --dport 53 -j ACCEPT
   ips=$(panel_ips)
   for ip in $ips; do
-    iptables -A CORG_CUTOFF -d "$ip" -p tcp --dport 443 -j ACCEPT
+    iptables -A VPS_CUTOFF -d "$ip" -p tcp --dport 443 -j ACCEPT
   done
-  iptables -A CORG_CUTOFF -j DROP
-  iptables -C OUTPUT -j CORG_CUTOFF 2>/dev/null || iptables -I OUTPUT 1 -j CORG_CUTOFF
+  iptables -A VPS_CUTOFF -j DROP
+  iptables -C OUTPUT -j VPS_CUTOFF 2>/dev/null || iptables -I OUTPUT 1 -j VPS_CUTOFF
   throttle_state_set mode cutoff
   throttle_state_set mbps 0
   throttle_state_set panel_ips "$ips"
@@ -519,7 +525,7 @@ check_update() {
   cp -f "$SELF_PATH" "$(dirname "$CONF")/agent.sh.bak-$(date +%Y%m%d%H%M)" 2>/dev/null
   cp -f "$tmp" "$SELF_PATH" && chmod +x "$SELF_PATH" && rm -f "$tmp"
   echo "自动更新：已换成新版 agent，重启服务…" >&2
-  systemctl restart corg-agent 2>/dev/null || exec bash "$SELF_PATH"
+  systemctl restart vps-agent 2>/dev/null || exec bash "$SELF_PATH"
 }
 
 if [ "${1:-}" = "version" ]; then

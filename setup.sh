@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Corg Panel 一键安装脚本（面板端 / 采集端 / 添加服务器，一个文件全包）
+# VPS Panel 一键安装脚本（面板端 / 采集端 / 添加服务器，一个文件全包）
 # 用法：
 # bash setup.sh 交互菜单
 # bash setup.sh panel 在本机安装面板
@@ -8,8 +8,8 @@
 # bash setup.sh extract <目录> 只把内嵌的 panel.py / agent.sh 解出来（高级用法）
 set -e
 
-DEST_PANEL="/opt/corg-panel"
-DEST_AGENT="/opt/corg-agent"
+DEST_PANEL="/opt/vps-panel"
+DEST_AGENT="/opt/vps-agent"
 
 need_root() {
 if test "$(id -u)" != "0"; then
@@ -26,15 +26,15 @@ fi
 }
 
 install_shortcut() {
-# 把 setup.sh 自己装成系统命令 corg：以后输 corg 就能调出菜单
+# 把 setup.sh 自己装成系统命令 vps：以后输 vps 就能调出菜单
 local self=""
 self=$(readlink -f "$0" 2>/dev/null || echo "")
 case "$self" in
-*setup.sh|*/corg)
+*setup.sh|*/vps)
 if test -f "$self"; then
-if cp "$self" /usr/local/bin/corg 2>/dev/null; then
-chmod +x /usr/local/bin/corg 2>/dev/null || true
-echo "⌨ 快捷命令已装好：以后输 corg 就能打开这个菜单"
+if cp "$self" /usr/local/bin/vps 2>/dev/null; then
+chmod +x /usr/local/bin/vps 2>/dev/null || true
+echo "⌨ 快捷命令已装好：以后输 vps 就能打开这个菜单"
 fi
 fi
 ;;
@@ -70,11 +70,11 @@ eval "$var=\"\$val\""
 
 write_panel_py() {
 mkdir -p "$1"
-cat > "$1/panel.py" <<'CORG_PANEL_PY_EOF'
+cat > "$1/panel.py" <<'VPS_PANEL_PY_EOF'
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Corg Panel —— 轻量服务器监控面板（服务端）
+VPS Panel —— 轻量服务器监控面板（服务端）
 设计原则：只有 Agent 主动上报，面板不向服务器下发任何命令，没有远程执行通道。
 仅使用 Python 标准库，无需 pip 安装任何东西。
 """
@@ -96,8 +96,8 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.environ.get("CORG_PANEL_CONFIG", os.path.join(BASE, "config.json"))
-DB_PATH = os.environ.get("CORG_PANEL_DB", os.path.join(BASE, "panel.db"))
+CONFIG_PATH = os.environ.get("VPS_PANEL_CONFIG", os.environ.get("CORG_PANEL_CONFIG", os.path.join(BASE, "config.json")))
+DB_PATH = os.environ.get("VPS_PANEL_DB", os.environ.get("CORG_PANEL_DB", os.path.join(BASE, "panel.db")))
 LATEST_PATH = os.path.join(BASE, "latest.json")
 AGENT_DL_PATH = os.path.join(BASE, "agent.sh")
 UPDATER_PATH = os.path.join(BASE, "updater.sh")
@@ -1059,7 +1059,7 @@ button{width:100%;margin-top:20px;padding:12px;border:0;border-radius:9px;backgr
 </head>
 <body>
 <form class="card" method="post" action="/login">
-<h1>Corg Panel 登录</h1>
+<h1>VPS Panel 登录</h1>
 <div class="err">__LOGIN_ERROR__</div>
 <label>用户名</label>
 <input name="username" autocomplete="username" autocapitalize="off" required>
@@ -1080,7 +1080,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _session_token(self, user, expiry):
-        key = hashlib.sha256(("corg-session:" + str(self.cfg.get("dashboard_password", ""))).encode("utf-8")).digest()
+        key = hashlib.sha256(("vps-session:" + str(self.cfg.get("dashboard_password", ""))).encode("utf-8")).digest()
         sig = hmac.new(key, ("%s:%d" % (user, expiry)).encode("utf-8"), hashlib.sha256).hexdigest()
         return "%d.%s" % (expiry, sig)
 
@@ -1089,8 +1089,8 @@ class Handler(BaseHTTPRequestHandler):
         token = ""
         for part in raw.split(";"):
             part = part.strip()
-            if part.startswith("corg_session="):
-                token = part[len("corg_session="):]
+            if part.startswith("vps_session="):
+                token = part[len("vps_session="):]
                 break
         if not token or "." not in token:
             return False
@@ -1132,7 +1132,7 @@ class Handler(BaseHTTPRequestHandler):
         token = self._session_token(user, expiry)
         self.send_response(302)
         self.send_header("Location", "/")
-        self.send_header("Set-Cookie", "corg_session=%s; Max-Age=%d; Path=/; HttpOnly; Secure; SameSite=Lax" % (token, 90 * 24 * 3600))
+        self.send_header("Set-Cookie", "vps_session=%s; Max-Age=%d; Path=/; HttpOnly; Secure; SameSite=Lax" % (token, 90 * 24 * 3600))
         self.end_headers()
 
     def _auth_ok(self):
@@ -1168,7 +1168,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _need_auth(self):
         self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="Corg Panel"')
+        self.send_header("WWW-Authenticate", 'Basic realm="VPS Panel"')
         self.end_headers()
 
     def do_GET(self):
@@ -1350,7 +1350,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         repo = str((data.get("repository") or {}).get("full_name") or "")
-        want_repo = str(self.cfg.get("github_repo") or "caoj8898-tech/corg-panel")
+        want_repo = str(self.cfg.get("github_repo") or "caoj8898-tech/vps-panel")
         if repo and repo != want_repo:
             return self._send_json({"status": "ignored"})
         commit = str(data.get("after") or "")
@@ -1755,7 +1755,7 @@ def set_webhook_secret(secret):
 def set_github_repo(repo):
     repo = (repo or "").strip()
     if not repo or "/" not in repo:
-        print("仓库格式不对，要像这样：caoj8898-tech/corg-panel")
+        print("仓库格式不对，要像这样：caoj8898-tech/vps-panel")
         return
     cfg = load_config()
     cfg["github_repo"] = repo
@@ -1765,7 +1765,7 @@ def set_github_repo(repo):
 
 def github_status():
     cfg = load_config()
-    print("仓库：%s（分支 %s）" % (cfg.get("github_repo") or "caoj8898-tech/corg-panel", cfg.get("github_branch") or "main"))
+    print("仓库：%s（分支 %s）" % (cfg.get("github_repo") or "caoj8898-tech/vps-panel", cfg.get("github_branch") or "main"))
     print("GitHub token：%s" % _mask(cfg.get("github_token")))
     print("Webhook 密钥：%s" % _mask(cfg.get("webhook_secret")))
     lv = latest_versions()
@@ -2023,7 +2023,7 @@ def main():
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "test-alert":
         cfg = load_config()
-        notify(cfg, "✅ Corg Panel 告警测试：能收到这条，说明推送通道配好了。")
+        notify(cfg, "✅ VPS Panel 告警测试：能收到这条，说明推送通道配好了。")
         print("测试告警已发出（发到哪个通道取决于 config.json 里 alerts 的配置）")
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "list":
@@ -2113,24 +2113,24 @@ def main():
     port = int(cfg.get("port", 25800))
     threading.Thread(target=alert_loop, args=(cfg,), daemon=True).start()
     httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print("Corg Panel 已启动: http://0.0.0.0:%d  (服务器 %d 台)" % (port, len(cfg.get("servers", []))))
+    print("VPS Panel 已启动: http://0.0.0.0:%d  (服务器 %d 台)" % (port, len(cfg.get("servers", []))))
     httpd.serve_forever()
 
 
 if __name__ == "__main__":
     main()
-CORG_PANEL_PY_EOF
+VPS_PANEL_PY_EOF
 }
 
 write_agent_sh() {
 mkdir -p "$1"
-cat > "$1/agent.sh" <<'CORG_AGENT_SH_EOF'
+cat > "$1/agent.sh" <<'VPS_AGENT_SH_EOF'
 #!/usr/bin/env bash
-# Corg Panel 采集端：在被监控的服务器上运行，只向面板上报数据，不监听任何端口，不接受任何指令。
-# 配置文件：/opt/corg-agent/agent.conf（PANEL_URL / TOKEN / INTERVAL / PING_TARGETS）
+# VPS Panel 采集端：在被监控的服务器上运行，只向面板上报数据，不监听任何端口，不接受任何指令。
+# 配置文件：/opt/vps-agent/agent.conf（PANEL_URL / TOKEN / INTERVAL / PING_TARGETS）
 set -u
 
-CONF="${CORG_AGENT_CONF:-/opt/corg-agent/agent.conf}"
+CONF="${VPS_AGENT_CONF:-${CORG_AGENT_CONF:-/opt/vps-agent/agent.conf}}"
 [ -f "$CONF" ] && . "$CONF"
 PANEL_URL="${PANEL_URL:-}"
 TOKEN="${TOKEN:-}"
@@ -2422,6 +2422,12 @@ clear_throttle() {
     tc qdisc del dev "$iface" root 2>/dev/null
   fi
   if command -v iptables >/dev/null 2>&1; then
+    iptables -D OUTPUT -j VPS_CUTOFF 2>/dev/null
+    iptables -F VPS_CUTOFF 2>/dev/null
+    iptables -X VPS_CUTOFF 2>/dev/null
+  fi
+  # 兼容旧版：改名前的链叫 CORG_CUTOFF，迁移时顺手清掉，免得旧链残留断流
+  if command -v iptables >/dev/null 2>&1; then
     iptables -D OUTPUT -j CORG_CUTOFF 2>/dev/null
     iptables -F CORG_CUTOFF 2>/dev/null
     iptables -X CORG_CUTOFF 2>/dev/null
@@ -2449,18 +2455,18 @@ apply_cutoff() {
   local iface=$1 ips ip
   command -v iptables >/dev/null 2>&1 || { echo "断流需要 iptables，未安装，跳过断流（上报不受影响）" >&2; return 1; }
   command -v tc >/dev/null 2>&1 && tc qdisc del dev "$iface" root 2>/dev/null
-  iptables -N CORG_CUTOFF 2>/dev/null || iptables -F CORG_CUTOFF 2>/dev/null
-  iptables -A CORG_CUTOFF -o lo -j ACCEPT
-  iptables -A CORG_CUTOFF -p tcp --sport 22 -j ACCEPT
-  iptables -A CORG_CUTOFF -p tcp --dport 22 -j ACCEPT
-  iptables -A CORG_CUTOFF -p udp --dport 53 -j ACCEPT
-  iptables -A CORG_CUTOFF -p tcp --dport 53 -j ACCEPT
+  iptables -N VPS_CUTOFF 2>/dev/null || iptables -F VPS_CUTOFF 2>/dev/null
+  iptables -A VPS_CUTOFF -o lo -j ACCEPT
+  iptables -A VPS_CUTOFF -p tcp --sport 22 -j ACCEPT
+  iptables -A VPS_CUTOFF -p tcp --dport 22 -j ACCEPT
+  iptables -A VPS_CUTOFF -p udp --dport 53 -j ACCEPT
+  iptables -A VPS_CUTOFF -p tcp --dport 53 -j ACCEPT
   ips=$(panel_ips)
   for ip in $ips; do
-    iptables -A CORG_CUTOFF -d "$ip" -p tcp --dport 443 -j ACCEPT
+    iptables -A VPS_CUTOFF -d "$ip" -p tcp --dport 443 -j ACCEPT
   done
-  iptables -A CORG_CUTOFF -j DROP
-  iptables -C OUTPUT -j CORG_CUTOFF 2>/dev/null || iptables -I OUTPUT 1 -j CORG_CUTOFF
+  iptables -A VPS_CUTOFF -j DROP
+  iptables -C OUTPUT -j VPS_CUTOFF 2>/dev/null || iptables -I OUTPUT 1 -j VPS_CUTOFF
   throttle_state_set mode cutoff
   throttle_state_set mbps 0
   throttle_state_set panel_ips "$ips"
@@ -2646,7 +2652,7 @@ check_update() {
   cp -f "$SELF_PATH" "$(dirname "$CONF")/agent.sh.bak-$(date +%Y%m%d%H%M)" 2>/dev/null
   cp -f "$tmp" "$SELF_PATH" && chmod +x "$SELF_PATH" && rm -f "$tmp"
   echo "自动更新：已换成新版 agent，重启服务…" >&2
-  systemctl restart corg-agent 2>/dev/null || exec bash "$SELF_PATH"
+  systemctl restart vps-agent 2>/dev/null || exec bash "$SELF_PATH"
 }
 
 if [ "${1:-}" = "version" ]; then
@@ -2687,15 +2693,15 @@ while true; do
   fi
   sleep "$INTERVAL"
 done
-CORG_AGENT_SH_EOF
+VPS_AGENT_SH_EOF
 chmod +x "$1/agent.sh"
 }
 
 write_updater_sh() {
 mkdir -p "$1"
-cat > "$1/updater.sh" <<'CORG_UPDATER_SH_EOF'
+cat > "$1/updater.sh" <<'VPS_UPDATER_SH_EOF'
 #!/usr/bin/env bash
-# Corg Panel 自动更新器（Oracle 面板机专用）
+# VPS Panel 自动更新器（Oracle 面板机专用）
 # 由 GitHub webhook 触发（面板 _handle_github_webhook detached 启动），也可以手动跑。
 # 只做：从 GitHub 拉新文件 -> 校验 -> 备份 -> 替换 -> 重启 -> 健康检查 -> 失败回滚。
 # 面板本身不向任何服务器下命令；DediRock/CC 的 agent 是下次上报时自己从面板拉新版。
@@ -2726,11 +2732,11 @@ cfg_get() {
   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else ""))' "$CONFIG" "$1" "${2:-}" 2>/dev/null
 }
 
-REPO="$(cfg_get github_repo "caoj8898-tech/corg-panel")"
+REPO="$(cfg_get github_repo "caoj8898-tech/vps-panel")"
 BRANCH="$(cfg_get github_branch "main")"
 TOKEN="$(cfg_get github_token "")"
 PORT="$(cfg_get port "25800")"
-RAW_BASE="${CORG_GITHUB_RAW_BASE:-https://raw.githubusercontent.com}"
+RAW_BASE="${VPS_GITHUB_RAW_BASE:-${CORG_GITHUB_RAW_BASE:-https://raw.githubusercontent.com}}"
 
 log "自动更新开始：仓库 $REPO@$BRANCH，提交 ${COMMIT:-（未知）}"
 if [ -z "$REPO" ] || [ "${REPO#*/}" = "$REPO" ]; then
@@ -2789,7 +2795,7 @@ rm -rf "$TMPD"
 log "文件已替换，重启面板…"
 
 # 4) 重启面板 + 健康检查（/login 应返回 200），不行就回滚
-systemctl restart corg-panel 2>/dev/null
+systemctl restart vps-panel 2>/dev/null
 OK=0
 for i in $(seq 1 15); do
   sleep 1
@@ -2799,25 +2805,25 @@ done
 if [ "$OK" != "1" ]; then
   log "面板重启后不健康（/login 不是 200），回滚到备份并重启"
   cp -f "$DIR/panel.py.bak-$TS" "$DIR/panel.py" 2>/dev/null
-  systemctl restart corg-panel 2>/dev/null
+  systemctl restart vps-panel 2>/dev/null
   write_status failed "面板重启后不健康，已回滚到备份"
   exit 1
 fi
 log "面板已恢复（/login 200），更新 Oracle 本机 agent…"
 
 # 5) Oracle 本机 agent 也换新并重启（DediRock/CC 下次上报时自己从面板拉）
-AGENT_DIR="/opt/corg-agent"
+AGENT_DIR="/opt/vps-agent"
 if [ -d "$AGENT_DIR" ]; then
   cp -f "$AGENT_DIR/agent.sh" "$AGENT_DIR/agent.sh.bak-$TS" 2>/dev/null
   cp -f "$DIR/agent.sh" "$AGENT_DIR/agent.sh" 2>/dev/null
   chmod +x "$AGENT_DIR/agent.sh" 2>/dev/null
-  systemctl restart corg-agent 2>/dev/null
+  systemctl restart vps-agent 2>/dev/null
 fi
 
 write_status success ""
 log "自动更新完成：提交 ${COMMIT:-（未知）}，panel $PANEL_SHA，agent $AGENT_SHA"
 exit 0
-CORG_UPDATER_SH_EOF
+VPS_UPDATER_SH_EOF
 chmod +x "$1/updater.sh" 2>/dev/null || true
 }
 
@@ -2836,19 +2842,19 @@ echo "两次密码不一致或不足 6 位，改用系统自动生成"
 lp=""
 fi
 fi
-CORG_NEW_USER="${lu:-admin}" CORG_NEW_PASS="$lp" python3 -c "import json,secrets,os; u=os.environ.get('CORG_NEW_USER') or 'admin'; p=os.environ.get('CORG_NEW_PASS') or secrets.token_urlsafe(12); cfg={'port':25800,'dashboard_user':u,'dashboard_password':p,'servers':[],'alerts':{'enabled':True,'traffic_thresholds':[80,90,100],'offline_minutes':5,'telegram':{'bot_token':'','chat_id':''},'serverchan_sendkey':'','webhook_url':''}}; open('/opt/corg-panel/config.json','w',encoding='utf-8').write(json.dumps(cfg,ensure_ascii=False,indent=2)); print('面板登录已设置：用户',u,'| 密码',(p if not os.environ.get('CORG_NEW_PASS') else '你刚设置的那一个'))"
+VPS_NEW_USER="${lu:-admin}" VPS_NEW_PASS="$lp" python3 -c "import json,secrets,os; u=os.environ.get('VPS_NEW_USER') or 'admin'; p=os.environ.get('VPS_NEW_PASS') or secrets.token_urlsafe(12); cfg={'port':25800,'dashboard_user':u,'dashboard_password':p,'servers':[],'alerts':{'enabled':True,'traffic_thresholds':[80,90,100],'offline_minutes':5,'telegram':{'bot_token':'','chat_id':''},'serverchan_sendkey':'','webhook_url':''}}; open('/opt/vps-panel/config.json','w',encoding='utf-8').write(json.dumps(cfg,ensure_ascii=False,indent=2)); print('面板登录已设置：用户',u,'| 密码',(p if not os.environ.get('VPS_NEW_PASS') else '你刚设置的那一个'))"
 else
 echo "已有 config.json，保留原配置（密码在文件里）"
 fi
-cat > /etc/systemd/system/corg-panel.service <<'SVCEOF'
+cat > /etc/systemd/system/vps-panel.service <<'SVCEOF'
 [Unit]
-Description=Corg Panel (server monitor dashboard)
+Description=VPS Panel (server monitor dashboard)
 After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/corg-panel
-ExecStart=/usr/bin/python3 /opt/corg-panel/panel.py
+WorkingDirectory=/opt/vps-panel
+ExecStart=/usr/bin/python3 /opt/vps-panel/panel.py
 Restart=always
 RestartSec=3
 
@@ -2856,8 +2862,8 @@ RestartSec=3
 WantedBy=multi-user.target
 SVCEOF
 systemctl daemon-reload
-systemctl enable corg-panel
-systemctl restart corg-panel
+systemctl enable vps-panel
+systemctl restart vps-panel
 local ip
 ip=$(curl -s -m 5 ifconfig.me || echo "本机IP")
 echo ""
@@ -2885,7 +2891,7 @@ fi
 ;;
 esac
 fi
-test -z "$url" && ask "面板地址（如 https://mypanel.corg.cc.cd 或 http://1.2.3.4:25800）：" url
+test -z "$url" && ask "面板地址（如 https://vpspanel.corg.cc.cd 或 http://1.2.3.4:25800）：" url
 if test -z "$url"; then
 echo "面板地址不能为空" >&2
 exit 1
@@ -2906,14 +2912,14 @@ INTERVAL=60
 AUTO_UPDATE=1
 PING_TARGETS="电信|202.102.134.68,联通|210.21.196.6,移动|211.136.192.6"
 CONFEOF
-cat > /etc/systemd/system/corg-agent.service <<'SVCEOF'
+cat > /etc/systemd/system/vps-agent.service <<'SVCEOF'
 [Unit]
-Description=Corg Panel Agent (metrics reporter, outbound only)
+Description=VPS Panel Agent (metrics reporter, outbound only)
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/env bash /opt/corg-agent/agent.sh
+ExecStart=/usr/bin/env bash /opt/vps-agent/agent.sh
 Restart=always
 RestartSec=5
 
@@ -2921,10 +2927,10 @@ RestartSec=5
 WantedBy=multi-user.target
 SVCEOF
 systemctl daemon-reload
-systemctl enable corg-agent
-systemctl restart corg-agent
+systemctl enable vps-agent
+systemctl restart vps-agent
 if test -n "$token"; then
-echo "✅ Agent 已启动，60 秒内刷新面板应该能看到这台机上线（systemctl status corg-agent 可查状态）"
+echo "✅ Agent 已启动，60 秒内刷新面板应该能看到这台机上线（systemctl status vps-agent 可查状态）"
 else
 echo "✅ Agent 已启动（自动绑定模式）：去面板机运行 setup.sh，在「服务器管理 → 待绑定的 Agent」里批准这台机，它会自动领到 Token 开始上报，全程不用粘贴"
 fi
@@ -3299,7 +3305,7 @@ while true; do
 echo "限速设置（$sid）："
 python3 panel.py throttle-status "$sid"
 echo "说明：只限出站；断流时只保 SSH、DNS 和回面板的流量；每月重置日自动解除；"
-echo "      服务器上也可运行 bash /opt/corg-agent/agent.sh unthrottle 手动解除。"
+echo "      服务器上也可运行 bash /opt/vps-agent/agent.sh unthrottle 手动解除。"
 echo "  1) 启用/关闭限速（默认关闭）"
 echo "  2) 限速触发百分比"
 echo "  3) 限速值（Mbps）"
@@ -3360,7 +3366,7 @@ cd "$DEST_PANEL" && python3 panel.py github-status
 echo "GitHub 里 Webhook 地址填：https://你的面板域名/api/webhook/github（只选 push 事件）"
 echo "  1) 设置 GitHub 只读 token（私有仓库用，只放面板机，agent 不用）"
 echo "  2) 设置 Webhook 密钥（和 GitHub 里填的同一个）"
-echo "  3) 设置仓库（默认 caoj8898-tech/corg-panel）"
+echo "  3) 设置仓库（默认 caoj8898-tech/vps-panel）"
 echo "  4) 现在手动同步一次（立即从仓库拉新版，不用等推送）"
 echo "  0) 返回主菜单"
 local c=""
@@ -3377,13 +3383,13 @@ done
 
 do_export() {
 need_root
-local f="/opt/corg-panel-backup-$(date +%Y-%m-%d_%H%M%S).tar.gz"
-if tar -czf "$f" -C /opt corg-panel 2>/dev/null; then
+local f="/opt/vps-panel-backup-$(date +%Y-%m-%d_%H%M%S).tar.gz"
+if tar -czf "$f" -C /opt vps-panel 2>/dev/null; then
 echo "✅ 备份已导出：$f"
 echo "导出日期：$(date +%Y-%m-%d)，大小：$(du -h "$f" | cut -f1)"
 echo "里面是面板的全部配置和历史数据。把这个文件再存一份到别的地方（网盘、自己电脑），才算真备份。"
 else
-echo "导出失败，请确认 /opt/corg-panel 存在" >&2
+echo "导出失败，请确认 /opt/vps-panel 存在" >&2
 fi
 local x=""
 ask "按回车返回：" x
@@ -3393,11 +3399,11 @@ do_restore() {
 need_root
 local files=()
 local f=""
-for f in /opt/corg-panel-backup-*.tar.gz; do
+for f in /opt/vps-panel-backup-*.tar.gz; do
 test -f "$f" && files+=("$f")
 done
 if test ${#files[@]} -eq 0; then
-echo "在 /opt/ 下没找到备份文件（文件名像 corg-panel-backup-2026-11-18_154743.tar.gz）"
+echo "在 /opt/ 下没找到备份文件（文件名像 vps-panel-backup-2026-11-18_154743.tar.gz）"
 echo "先把备份文件传到这台机的 /opt/ 目录下，再来恢复。"
 local x=""
 ask "按回车返回：" x
@@ -3416,8 +3422,8 @@ case "$n" in
 esac
 local target="${files[$((n-1))]}"
 test -z "$target" && return
-if ! tar -tzf "$target" 2>/dev/null | grep -q "corg-panel/config.json"; then
-echo "这个文件不像面板备份（里面没有 corg-panel/config.json），已取消" >&2
+if ! tar -tzf "$target" 2>/dev/null | grep -q "vps-panel/config.json"; then
+echo "这个文件不像面板备份（里面没有 vps-panel/config.json），已取消" >&2
 return
 fi
 echo "⚠️ 恢复会把面板现在的数据（服务器档案、历史流量、提醒设置）全部换成这个备份里的状态：$target"
@@ -3428,15 +3434,15 @@ y|Y) ;;
 *) echo "已取消"; return;;
 esac
 echo "先自动备份一份当前数据（恢复错了还能退回来）…"
-tar -czf "/opt/corg-panel-backup-$(date +%Y-%m-%d_%H%M%S)-before-restore.tar.gz" -C /opt corg-panel 2>/dev/null
-systemctl stop corg-panel 2>/dev/null
+tar -czf "/opt/vps-panel-backup-$(date +%Y-%m-%d_%H%M%S)-before-restore.tar.gz" -C /opt vps-panel 2>/dev/null
+systemctl stop vps-panel 2>/dev/null
 tar -xzf "$target" -C /opt
-systemctl start corg-panel 2>/dev/null
+systemctl start vps-panel 2>/dev/null
 sleep 1
-if systemctl is-active --quiet corg-panel 2>/dev/null; then
+if systemctl is-active --quiet vps-panel 2>/dev/null; then
 echo "✅ 恢复完成，面板已重新启动，刷新网页看看数据对不对"
 else
-echo "⚠️ 文件已恢复，但面板服务没起来：运行 systemctl status corg-panel 看一下；实在不行就把刚才自动备份的 before-restore 文件再恢复回来" >&2
+echo "⚠️ 文件已恢复，但面板服务没起来：运行 systemctl status vps-panel 看一下；实在不行就把刚才自动备份的 before-restore 文件再恢复回来" >&2
 fi
 local x=""
 ask "按回车返回：" x
@@ -3465,7 +3471,7 @@ need_panel || return
 echo "把面板绑定到一个 Cloudflare 隧道域名：绑完用 https://域名 就能打开面板，不用记 IP，也不用暴露端口。"
 echo "前提：先在 Cloudflare Zero Trust 后台建好隧道，并给这个域名加好路由（公共主机名 → 服务 http://localhost:25800），拿到隧道 Token 再回来填。"
 local domain="${1:-}" token=""
-test -z "$domain" && ask "隧道域名（如 mypanel.corg.cc.cd）：" domain
+test -z "$domain" && ask "隧道域名（如 vpspanel.corg.cc.cd）：" domain
 test -z "$domain" && return
 ask_secret "粘贴隧道 Token（输入不显示，粘完按回车）：" token
 if test -z "$token"; then
@@ -3489,12 +3495,12 @@ if ! command -v cloudflared >/dev/null 2>&1; then
 echo "cloudflared 安装失败" >&2
 return
 fi
-systemctl stop corg-tunnel 2>/dev/null || true
+systemctl stop vps-tunnel 2>/dev/null || true
 local cfbin=""
 cfbin=$(command -v cloudflared)
-cat > /etc/systemd/system/corg-tunnel.service <<SVCEOF
+cat > /etc/systemd/system/vps-tunnel.service <<SVCEOF
 [Unit]
-Description=Corg Panel Cloudflare Tunnel
+Description=VPS Panel Cloudflare Tunnel
 After=network-online.target
 Wants=network-online.target
 
@@ -3509,11 +3515,11 @@ WantedBy=multi-user.target
 SVCEOF
 token=""
 systemctl daemon-reload || true
-systemctl enable corg-tunnel >/dev/null 2>&1 || true
-systemctl restart corg-tunnel || true
+systemctl enable vps-tunnel >/dev/null 2>&1 || true
+systemctl restart vps-tunnel || true
 sleep 3
-if ! systemctl is-active --quiet corg-tunnel; then
-echo "⚠️ 隧道服务没启动起来，运行 systemctl status corg-tunnel 看一下" >&2
+if ! systemctl is-active --quiet vps-tunnel; then
+echo "⚠️ 隧道服务没启动起来，运行 systemctl status vps-tunnel 看一下" >&2
 return
 fi
 echo "✅ 隧道服务已启动，正在验证域名能不能打开面板…"
@@ -3535,7 +3541,7 @@ ask "按回车返回主菜单：" x
 }
 
 do_extract() {
-local dir="${1:-./corg-panel-src}"
+local dir="${1:-./vps-panel-src}"
 write_panel_py "$dir"
 write_agent_sh "$dir"
 write_updater_sh "$dir"
@@ -3544,9 +3550,9 @@ echo "已解出到 $dir（panel.py / agent.sh / updater.sh）"
 
 uninstall_agent() {
 need_root
-systemctl stop corg-agent 2>/dev/null || true
-systemctl disable corg-agent 2>/dev/null || true
-rm -f /etc/systemd/system/corg-agent.service
+systemctl stop vps-agent 2>/dev/null || true
+systemctl disable vps-agent 2>/dev/null || true
+rm -f /etc/systemd/system/vps-agent.service
 systemctl daemon-reload 2>/dev/null || true
 rm -rf "$DEST_AGENT"
 echo "✔ Agent 已卸载：服务已停用并删除，$DEST_AGENT 已清空"
@@ -3555,9 +3561,9 @@ echo "✔ Agent 已卸载：服务已停用并删除，$DEST_AGENT 已清空"
 uninstall_panel() {
 need_root
 local purge="${1:-keep}"
-systemctl stop corg-panel 2>/dev/null || true
-systemctl disable corg-panel 2>/dev/null || true
-rm -f /etc/systemd/system/corg-panel.service
+systemctl stop vps-panel 2>/dev/null || true
+systemctl disable vps-panel 2>/dev/null || true
+rm -f /etc/systemd/system/vps-panel.service
 systemctl daemon-reload 2>/dev/null || true
 if test "$purge" = "purge"; then
 rm -rf "$DEST_PANEL"
@@ -3575,7 +3581,7 @@ echo "✔ 已全部卸载：本机的 Agent 和面板都移除了（其他机器
 }
 
 do_uninstall() {
-echo "卸载本机的 Corg Panel 组件："
+echo "卸载本机的 VPS Panel 组件："
 echo "  1) 卸载 Agent（采集端）"
 echo "  2) 卸载面板（保留数据，重装可恢复）"
 echo "  3) 卸载面板（连数据一起删，彻底清除）"
@@ -3595,7 +3601,7 @@ esac
 }
 
 menu() {
-echo "Corg Panel 一键安装（版本 20261118.19）"
+echo "VPS Panel 一键安装（版本 20261118.20）"
 echo "  1) 在本机安装面板（主控）"
 echo "  2) 给面板添加一台服务器（在面板机上运行）"
 echo "  3) 在本机安装采集端（Agent）"
@@ -3627,9 +3633,9 @@ esac
 }
 
 if test -f "$0"; then
-  if test "$0" != "/usr/local/bin/corg"; then
-    cp "$0" /usr/local/bin/corg 2>/dev/null || true
-    chmod +x /usr/local/bin/corg 2>/dev/null || true
+  if test "$0" != "/usr/local/bin/vps"; then
+    cp "$0" /usr/local/bin/vps 2>/dev/null || true
+    chmod +x /usr/local/bin/vps 2>/dev/null || true
   fi
 fi
 

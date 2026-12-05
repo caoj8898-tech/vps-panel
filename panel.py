@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Corg Panel —— 轻量服务器监控面板（服务端）
+VPS Panel —— 轻量服务器监控面板（服务端）
 设计原则：只有 Agent 主动上报，面板不向服务器下发任何命令，没有远程执行通道。
 仅使用 Python 标准库，无需 pip 安装任何东西。
 """
@@ -23,8 +23,8 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.environ.get("CORG_PANEL_CONFIG", os.path.join(BASE, "config.json"))
-DB_PATH = os.environ.get("CORG_PANEL_DB", os.path.join(BASE, "panel.db"))
+CONFIG_PATH = os.environ.get("VPS_PANEL_CONFIG", os.environ.get("CORG_PANEL_CONFIG", os.path.join(BASE, "config.json")))
+DB_PATH = os.environ.get("VPS_PANEL_DB", os.environ.get("CORG_PANEL_DB", os.path.join(BASE, "panel.db")))
 LATEST_PATH = os.path.join(BASE, "latest.json")
 AGENT_DL_PATH = os.path.join(BASE, "agent.sh")
 UPDATER_PATH = os.path.join(BASE, "updater.sh")
@@ -986,7 +986,7 @@ button{width:100%;margin-top:20px;padding:12px;border:0;border-radius:9px;backgr
 </head>
 <body>
 <form class="card" method="post" action="/login">
-<h1>Corg Panel 登录</h1>
+<h1>VPS Panel 登录</h1>
 <div class="err">__LOGIN_ERROR__</div>
 <label>用户名</label>
 <input name="username" autocomplete="username" autocapitalize="off" required>
@@ -1007,7 +1007,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _session_token(self, user, expiry):
-        key = hashlib.sha256(("corg-session:" + str(self.cfg.get("dashboard_password", ""))).encode("utf-8")).digest()
+        key = hashlib.sha256(("vps-session:" + str(self.cfg.get("dashboard_password", ""))).encode("utf-8")).digest()
         sig = hmac.new(key, ("%s:%d" % (user, expiry)).encode("utf-8"), hashlib.sha256).hexdigest()
         return "%d.%s" % (expiry, sig)
 
@@ -1016,8 +1016,8 @@ class Handler(BaseHTTPRequestHandler):
         token = ""
         for part in raw.split(";"):
             part = part.strip()
-            if part.startswith("corg_session="):
-                token = part[len("corg_session="):]
+            if part.startswith("vps_session="):
+                token = part[len("vps_session="):]
                 break
         if not token or "." not in token:
             return False
@@ -1059,7 +1059,7 @@ class Handler(BaseHTTPRequestHandler):
         token = self._session_token(user, expiry)
         self.send_response(302)
         self.send_header("Location", "/")
-        self.send_header("Set-Cookie", "corg_session=%s; Max-Age=%d; Path=/; HttpOnly; Secure; SameSite=Lax" % (token, 90 * 24 * 3600))
+        self.send_header("Set-Cookie", "vps_session=%s; Max-Age=%d; Path=/; HttpOnly; Secure; SameSite=Lax" % (token, 90 * 24 * 3600))
         self.end_headers()
 
     def _auth_ok(self):
@@ -1095,7 +1095,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _need_auth(self):
         self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="Corg Panel"')
+        self.send_header("WWW-Authenticate", 'Basic realm="VPS Panel"')
         self.end_headers()
 
     def do_GET(self):
@@ -1277,7 +1277,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         repo = str((data.get("repository") or {}).get("full_name") or "")
-        want_repo = str(self.cfg.get("github_repo") or "caoj8898-tech/corg-panel")
+        want_repo = str(self.cfg.get("github_repo") or "caoj8898-tech/vps-panel")
         if repo and repo != want_repo:
             return self._send_json({"status": "ignored"})
         commit = str(data.get("after") or "")
@@ -1682,7 +1682,7 @@ def set_webhook_secret(secret):
 def set_github_repo(repo):
     repo = (repo or "").strip()
     if not repo or "/" not in repo:
-        print("仓库格式不对，要像这样：caoj8898-tech/corg-panel")
+        print("仓库格式不对，要像这样：caoj8898-tech/vps-panel")
         return
     cfg = load_config()
     cfg["github_repo"] = repo
@@ -1692,7 +1692,7 @@ def set_github_repo(repo):
 
 def github_status():
     cfg = load_config()
-    print("仓库：%s（分支 %s）" % (cfg.get("github_repo") or "caoj8898-tech/corg-panel", cfg.get("github_branch") or "main"))
+    print("仓库：%s（分支 %s）" % (cfg.get("github_repo") or "caoj8898-tech/vps-panel", cfg.get("github_branch") or "main"))
     print("GitHub token：%s" % _mask(cfg.get("github_token")))
     print("Webhook 密钥：%s" % _mask(cfg.get("webhook_secret")))
     lv = latest_versions()
@@ -1950,7 +1950,7 @@ def main():
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "test-alert":
         cfg = load_config()
-        notify(cfg, "✅ Corg Panel 告警测试：能收到这条，说明推送通道配好了。")
+        notify(cfg, "✅ VPS Panel 告警测试：能收到这条，说明推送通道配好了。")
         print("测试告警已发出（发到哪个通道取决于 config.json 里 alerts 的配置）")
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "list":
@@ -2040,7 +2040,7 @@ def main():
     port = int(cfg.get("port", 25800))
     threading.Thread(target=alert_loop, args=(cfg,), daemon=True).start()
     httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print("Corg Panel 已启动: http://0.0.0.0:%d  (服务器 %d 台)" % (port, len(cfg.get("servers", []))))
+    print("VPS Panel 已启动: http://0.0.0.0:%d  (服务器 %d 台)" % (port, len(cfg.get("servers", []))))
     httpd.serve_forever()
 
 

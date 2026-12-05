@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Corg Panel 面板端安装脚本：在选定的主控机上以 root 运行一次。
+# VPS Panel 面板端安装脚本：在选定的主控机上以 root 运行一次。
 # 用法：把 panel.py 和本脚本放在同一目录，执行 bash install-panel.sh
 set -e
 
@@ -9,7 +9,7 @@ if [ "$(id -u)" != "0" ]; then
 fi
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
-DEST="/opt/corg-panel"
+DEST="/opt/vps-panel"
 mkdir -p "$DEST"
 cp "$SRC_DIR/panel.py" "$DEST/panel.py"
 
@@ -34,9 +34,9 @@ EOF
   echo "已生成面板登录密码：$PASS （请记好，也保存在 $DEST/config.json 里）"
 fi
 
-cat > /etc/systemd/system/corg-panel.service <<EOF
+cat > /etc/systemd/system/vps-panel.service <<EOF
 [Unit]
-Description=Corg Panel (server monitor dashboard)
+Description=VPS Panel (server monitor dashboard)
 After=network.target
 
 [Service]
@@ -51,8 +51,8 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable corg-panel
-systemctl restart corg-panel
+systemctl enable vps-panel
+systemctl restart vps-panel
 
 echo ""
 echo "面板已启动，监听端口 25800。"
