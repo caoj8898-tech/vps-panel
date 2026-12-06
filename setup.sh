@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VPS Panel 一键安装脚本（面板端 / 采集端 / 添加服务器，一个文件全包）
+# Vps Panel 一键安装脚本（面板端 / 采集端 / 添加服务器，一个文件全包）
 # 用法：
 # bash setup.sh 交互菜单
 # bash setup.sh panel 在本机安装面板
@@ -10,6 +10,10 @@ set -e
 
 DEST_PANEL="/opt/vps-panel"
 DEST_AGENT="/opt/vps-agent"
+
+# 菜单颜色：黄字加粗
+C_MENU=$'\033[1;33m'
+C_RST=$'\033[0m'
 
 need_root() {
 if test "$(id -u)" != "0"; then
@@ -34,6 +38,7 @@ case "$self" in
 if test -f "$self"; then
 if cp "$self" /usr/local/bin/vps 2>/dev/null; then
 chmod +x /usr/local/bin/vps 2>/dev/null || true
+rm -f /usr/local/bin/corg 2>/dev/null || true
 echo "⌨ 快捷命令已装好：以后输 vps 就能打开这个菜单"
 fi
 fi
@@ -74,7 +79,7 @@ cat > "$1/panel.py" <<'VPS_PANEL_PY_EOF'
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VPS Panel —— 轻量服务器监控面板（服务端）
+Vps Panel —— 轻量服务器监控面板（服务端）
 设计原则：只有 Agent 主动上报，面板不向服务器下发任何命令，没有远程执行通道。
 仅使用 Python 标准库，无需 pip 安装任何东西。
 """
@@ -1114,7 +1119,7 @@ button{width:100%;margin-top:20px;padding:12px;border:0;border-radius:9px;backgr
 </head>
 <body>
 <form class="card" method="post" action="/login">
-<h1>VPS Panel 登录</h1>
+<h1>Vps Panel 登录</h1>
 <div class="err">__LOGIN_ERROR__</div>
 <label>用户名</label>
 <input name="username" autocomplete="username" autocapitalize="off" required>
@@ -1235,7 +1240,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _need_auth(self):
         self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="VPS Panel"')
+        self.send_header("WWW-Authenticate", 'Basic realm="Vps Panel"')
         self.end_headers()
 
     def _same_origin(self):
@@ -2134,7 +2139,7 @@ def main():
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "test-alert":
         cfg = load_config()
-        notify(cfg, "✅ VPS Panel 告警测试：能收到这条，说明推送通道配好了。")
+        notify(cfg, "✅ Vps Panel 告警测试：能收到这条，说明推送通道配好了。")
         print("测试告警已发出（发到哪个通道取决于 config.json 里 alerts 的配置）")
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "list":
@@ -2228,7 +2233,7 @@ def main():
     port = int(cfg.get("port", 25800))
     threading.Thread(target=alert_loop, args=(cfg,), daemon=True).start()
     httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print("VPS Panel 已启动: http://0.0.0.0:%d  (服务器 %d 台)" % (port, len(cfg.get("servers", []))))
+    print("Vps Panel 已启动: http://0.0.0.0:%d  (服务器 %d 台)" % (port, len(cfg.get("servers", []))))
     httpd.serve_forever()
 
 
@@ -2241,7 +2246,7 @@ write_agent_sh() {
 mkdir -p "$1"
 cat > "$1/agent.sh" <<'VPS_AGENT_SH_EOF'
 #!/usr/bin/env bash
-# VPS Panel 采集端：在被监控的服务器上运行，只向面板上报数据，不监听任何端口，不接受任何指令。
+# Vps Panel 采集端：在被监控的服务器上运行，只向面板上报数据，不监听任何端口，不接受任何指令。
 # 配置文件：/opt/vps-agent/agent.conf（PANEL_URL / TOKEN / INTERVAL / PING_TARGETS）
 set -u
 
@@ -2849,7 +2854,7 @@ write_updater_sh() {
 mkdir -p "$1"
 cat > "$1/updater.sh" <<'VPS_UPDATER_SH_EOF'
 #!/usr/bin/env bash
-# VPS Panel 自动更新器（Oracle 面板机专用）
+# Vps Panel 自动更新器（Oracle 面板机专用）
 # 由 GitHub webhook 触发（面板 _handle_github_webhook detached 启动），也可以手动跑。
 # 只做：从 GitHub 拉新文件 -> 校验 -> 备份 -> 替换 -> 重启 -> 健康检查 -> 失败回滚。
 # 面板本身不向任何服务器下命令；DediRock/CC 的 agent 是下次上报时自己从面板拉新版。
@@ -3004,7 +3009,7 @@ echo "已有 config.json，保留原配置（密码在文件里）"
 fi
 cat > /etc/systemd/system/vps-panel.service <<'SVCEOF'
 [Unit]
-Description=VPS Panel (server monitor dashboard)
+Description=Vps Panel (server monitor dashboard)
 After=network.target
 
 [Service]
@@ -3073,7 +3078,7 @@ CONFEOF
 chmod 600 "$DEST_AGENT/agent.conf" 2>/dev/null || true
 cat > /etc/systemd/system/vps-agent.service <<'SVCEOF'
 [Unit]
-Description=VPS Panel Agent (metrics reporter, outbound only)
+Description=Vps Panel Agent (metrics reporter, outbound only)
 After=network.target
 
 [Service]
@@ -3108,7 +3113,7 @@ test -z "$cc" && ask "国家代码（两位，如 US/JP/CN，留空则由 Agent 
 test -z "$gb" && ask "流量上限（GB，如 2048 是 2T，10240 是 10T；回车=0 不设上限）：" gb
 test -z "$gb" && gb="0"
 if test -z "$mode"; then
-echo "计费方式：1) 仅出站（甲骨文这种）  2) 双向（入+出合计）"
+echo "${C_MENU}计费方式：1) 仅出站（甲骨文这种）  2) 双向（入+出合计）${C_RST}"
 ask "输入数字（回车=1）：" mode
 fi
 case "$mode" in
@@ -3129,8 +3134,8 @@ python3 panel.py set-quota "$1" "$2" "$3"
 return
 fi
 while true; do
-echo "当前服务器（数字选机）："
-python3 panel.py list | awk -F'|' '{gsub(/^ +| +$/, "", $1); gsub(/^ +| +$/, "", $2); printf "  %d) %s (%s)\n", NR, $1, $2}'
+echo "${C_MENU}当前服务器（数字选机）：${C_RST}"
+python3 panel.py list | awk -F'|' '{gsub(/^ +| +$/, "", $1); gsub(/^ +| +$/, "", $2); printf "\033[1;33m  %d) %s (%s)\033[0m\n", NR, $1, $2}'
 local n="" sid=""
 ask "输入序号（直接回车结束）：" n
 test -z "$n" && break
@@ -3143,7 +3148,7 @@ local gb=""
 ask "$sid 的流量上限（GB，如 2048 是 2T，10240 是 10T）：" gb
 test -z "$gb" && continue
 local mc="" mode="tx"
-echo "计费方式：1) 仅出站（甲骨文这种）  2) 双向（入+出合计）"
+echo "${C_MENU}计费方式：1) 仅出站（甲骨文这种）  2) 双向（入+出合计）${C_RST}"
 ask "输入数字（回车=1）：" mc
 test "$mc" = "2" && mode="both"
 python3 panel.py set-quota "$sid" "$gb" "$mode"
@@ -3169,8 +3174,8 @@ esac
 return
 fi
 while true; do
-echo "当前服务器（数字选机）："
-python3 panel.py list | awk -F'|' '{gsub(/^ +| +$/, "", $1); gsub(/^ +| +$/, "", $2); printf "  %d) %s (%s)\n", NR, $1, $2}'
+echo "${C_MENU}当前服务器（数字选机）：${C_RST}"
+python3 panel.py list | awk -F'|' '{gsub(/^ +| +$/, "", $1); gsub(/^ +| +$/, "", $2); printf "\033[1;33m  %d) %s (%s)\033[0m\n", NR, $1, $2}'
 local n="" sid=""
 ask "输入要删除的序号（直接回车结束）：" n
 test -z "$n" && break
@@ -3193,14 +3198,14 @@ need_root
 need_panel || return
 cd "$DEST_PANEL" || return
 while true; do
-echo "提醒推送设置（流量快用完、服务器离线时通知你）："
+echo "${C_MENU}提醒推送设置（流量快用完、服务器离线时通知你）：${C_RST}"
 python3 panel.py alerts
-echo "  1) 设置 Telegram"
-echo "  2) 设置微信（ServerChan）"
-echo "  3) 设置 Webhook"
-echo "  4) 发送一条测试提醒"
-echo "  5) 打开 / 关闭提醒总开关"
-echo "  0) 返回主菜单"
+echo "${C_MENU}  1) 设置 Telegram${C_RST}"
+echo "${C_MENU}  2) 设置微信（ServerChan）${C_RST}"
+echo "${C_MENU}  3) 设置 Webhook${C_RST}"
+echo "${C_MENU}  4) 发送一条测试提醒${C_RST}"
+echo "${C_MENU}  5) 打开 / 关闭提醒总开关${C_RST}"
+echo "${C_MENU}  0) 返回主菜单${C_RST}"
 local c=""
 ask "输入数字：" c
 case "$c" in
@@ -3317,7 +3322,7 @@ test -n "$col" && python3 panel.py set-bg "$col"
 
 pick_server() {
 cd "$DEST_PANEL" || return
-python3 panel.py list | awk -F'|' '{printf "  %d) %s（%s）\n", NR, $1, $2}' > /dev/tty
+python3 panel.py list | awk -F'|' '{printf "\033[1;33m  %d) %s（%s）\033[0m\n", NR, $1, $2}' > /dev/tty
 local n=""
 ask "输入序号：" n
 case "$n" in
@@ -3329,7 +3334,7 @@ python3 panel.py list | sed -n "${n}p" | cut -d'|' -f1 | sed 's/^ *//; s/ *$//'
 do_expire() {
 need_root
 cd "$DEST_PANEL" || return
-echo "现在面板里的服务器："
+echo "${C_MENU}现在面板里的服务器：${C_RST}"
 local sid=""
 sid=$(pick_server)
 test -z "$sid" && return
@@ -3342,7 +3347,7 @@ python3 panel.py set-expire "$sid" "$d"
 do_country() {
 need_root
 cd "$DEST_PANEL" || return
-echo "现在面板里的服务器："
+echo "${C_MENU}现在面板里的服务器：${C_RST}"
 local sid=""
 sid=$(pick_server)
 test -z "$sid" && return
@@ -3355,7 +3360,7 @@ python3 panel.py set-country "$sid" "$cc"
 do_offset() {
 need_root
 cd "$DEST_PANEL" || return
-echo "现在面板里的服务器："
+echo "${C_MENU}现在面板里的服务器：${C_RST}"
 local sid=""
 sid=$(pick_server)
 test -z "$sid" && return
@@ -3368,7 +3373,7 @@ python3 panel.py set-offset "$sid" "$gb"
 do_reset() {
 need_root
 cd "$DEST_PANEL" || return
-echo "现在面板里的服务器："
+echo "${C_MENU}现在面板里的服务器：${C_RST}"
 local sid=""
 sid=$(pick_server)
 test -z "$sid" && return
@@ -3387,8 +3392,8 @@ lst=$(python3 panel.py pair-list)
 case "$lst" in
 *没有等待绑定*) echo "$lst"; return;;
 esac
-echo "等待绑定的 Agent："
-printf '%s\n' "$lst" | awk '{printf "  %d) %s\n", NR, $0}'
+echo "${C_MENU}等待绑定的 Agent：${C_RST}"
+printf '%s\n' "$lst" | awk '{printf "\033[1;33m  %d) %s\033[0m\n", NR, $0}'
 local n=""
 ask "输入要处理的序号（回车返回）：" n
 test -z "$n" && return
@@ -3425,18 +3430,18 @@ done
 do_servers() {
 need_panel || return
 while true; do
-echo "服务器管理："
-echo "  1) 查看所有服务器"
-echo "  2) 设置流量上限"
-echo "  3) 设置到期日"
-echo "  4) 待绑定的 Agent（自动绑定批准）"
-echo "  5) 删除一台服务器"
-echo "  6) 设置国家代码（国旗）"
-echo "  7) 设置本月已用流量（和服务商控制台对齐）"
-echo "  8) 设置流量重置日（对齐服务商周期）"
-echo "  9) 限速设置（流量限速 / 断流保护）"
-echo "  10) 修改服务器名称"
-echo "  0) 返回主菜单"
+echo "${C_MENU}服务器管理：${C_RST}"
+echo "${C_MENU}  1) 查看所有服务器${C_RST}"
+echo "${C_MENU}  2) 设置流量上限${C_RST}"
+echo "${C_MENU}  3) 设置到期日${C_RST}"
+echo "${C_MENU}  4) 待绑定的 Agent（自动绑定批准）${C_RST}"
+echo "${C_MENU}  5) 删除一台服务器${C_RST}"
+echo "${C_MENU}  6) 设置国家代码（国旗）${C_RST}"
+echo "${C_MENU}  7) 设置本月已用流量（和服务商控制台对齐）${C_RST}"
+echo "${C_MENU}  8) 设置流量重置日（对齐服务商周期）${C_RST}"
+echo "${C_MENU}  9) 限速设置（流量限速 / 断流保护）${C_RST}"
+echo "${C_MENU}  10) 修改服务器名称${C_RST}"
+echo "${C_MENU}  0) 返回主菜单${C_RST}"
 local c=""
 ask "输入数字：" c
 case "$c" in
@@ -3458,22 +3463,22 @@ done
 do_throttle() {
 need_root
 cd "$DEST_PANEL" || return
-echo "现在面板里的服务器："
+echo "${C_MENU}现在面板里的服务器：${C_RST}"
 local sid=""
 sid=$(pick_server)
 test -z "$sid" && return
 while true; do
-echo "限速设置（$sid）："
+echo "${C_MENU}限速设置（$sid）：${C_RST}"
 python3 panel.py throttle-status "$sid"
 echo "说明：只限出站；断流时只保 SSH、DNS 和回面板的流量；每月重置日自动解除；"
 echo "      服务器上也可运行 bash /opt/vps-agent/agent.sh unthrottle 手动解除。"
-echo "  1) 启用/关闭限速（默认关闭）"
-echo "  2) 限速触发百分比"
-echo "  3) 限速值（Mbps）"
-echo "  4) 启用/关闭断流（默认关闭）"
-echo "  5) 断流触发百分比"
-echo "  6) 立即解除限速/断流"
-echo "  0) 返回上级菜单"
+echo "${C_MENU}  1) 启用/关闭限速（默认关闭）${C_RST}"
+echo "${C_MENU}  2) 限速触发百分比${C_RST}"
+echo "${C_MENU}  3) 限速值（Mbps）${C_RST}"
+echo "${C_MENU}  4) 启用/关闭断流（默认关闭）${C_RST}"
+echo "${C_MENU}  5) 断流触发百分比${C_RST}"
+echo "${C_MENU}  6) 立即解除限速/断流${C_RST}"
+echo "${C_MENU}  0) 返回上级菜单${C_RST}"
 local c=""
 ask "输入数字：" c
 case "$c" in
@@ -3492,7 +3497,7 @@ done
 do_rename() {
 need_root
 cd "$DEST_PANEL" || return
-echo "现在面板里的服务器："
+echo "${C_MENU}现在面板里的服务器：${C_RST}"
 local sid=""
 sid=$(pick_server)
 test -z "$sid" && return
@@ -3505,10 +3510,10 @@ python3 panel.py set-name "$sid" "$nm"
 do_looks() {
 need_panel || return
 while true; do
-echo "面板外观设置："
-echo "  1) 修改左上角名称"
-echo "  2) 修改背景颜色"
-echo "  0) 返回主菜单"
+echo "${C_MENU}面板外观设置：${C_RST}"
+echo "${C_MENU}  1) 修改左上角名称${C_RST}"
+echo "${C_MENU}  2) 修改背景颜色${C_RST}"
+echo "${C_MENU}  0) 返回主菜单${C_RST}"
 local c=""
 ask "输入数字：" c
 case "$c" in
@@ -3522,14 +3527,14 @@ done
 do_update() {
 need_panel || return
 while true; do
-echo "自动更新设置（仓库一更新，所有服务器自动同步，不用手动粘命令）："
+echo "${C_MENU}自动更新设置（仓库一更新，所有服务器自动同步，不用手动粘命令）：${C_RST}"
 cd "$DEST_PANEL" && python3 panel.py github-status
 echo "GitHub 里 Webhook 地址填：https://你的面板域名/api/webhook/github（只选 push 事件）"
-echo "  1) 设置 GitHub 只读 token（私有仓库用，只放面板机，agent 不用）"
-echo "  2) 设置 Webhook 密钥（和 GitHub 里填的同一个）"
-echo "  3) 设置仓库（默认 caoj8898-tech/vps-panel）"
-echo "  4) 现在手动同步一次（立即从仓库拉新版，不用等推送）"
-echo "  0) 返回主菜单"
+echo "${C_MENU}  1) 设置 GitHub 只读 token（私有仓库用，只放面板机，agent 不用）${C_RST}"
+echo "${C_MENU}  2) 设置 Webhook 密钥（和 GitHub 里填的同一个）${C_RST}"
+echo "${C_MENU}  3) 设置仓库（默认 caoj8898-tech/vps-panel）${C_RST}"
+echo "${C_MENU}  4) 现在手动同步一次（立即从仓库拉新版，不用等推送）${C_RST}"
+echo "${C_MENU}  0) 返回主菜单${C_RST}"
 local c=""
 ask "输入数字：" c
 case "$c" in
@@ -3571,10 +3576,10 @@ local x=""
 ask "按回车返回：" x
 return
 fi
-echo "找到这些备份文件："
+echo "${C_MENU}找到这些备份文件：${C_RST}"
 local i=1
 for f in "${files[@]}"; do
-echo "  $i) $f（大小 $(du -h "$f" | cut -f1)）"
+echo "${C_MENU}  $i) $f（大小 $(du -h "$f" | cut -f1)）${C_RST}"
 i=$((i+1))
 done
 local n=""
@@ -3618,10 +3623,10 @@ ask "按回车返回：" x
 do_backup_menu() {
 need_panel || return
 while true; do
-echo "数据备份与恢复："
-echo "  1) 导出备份（把面板数据打包成一个文件，文件名带日期）"
-echo "  2) 从备份文件恢复"
-echo "  0) 返回主菜单"
+echo "${C_MENU}数据备份与恢复：${C_RST}"
+echo "${C_MENU}  1) 导出备份（把面板数据打包成一个文件，文件名带日期）${C_RST}"
+echo "${C_MENU}  2) 从备份文件恢复${C_RST}"
+echo "${C_MENU}  0) 返回主菜单${C_RST}"
 local c=""
 ask "输入数字：" c
 case "$c" in
@@ -3669,7 +3674,7 @@ printf 'TUNNEL_TOKEN=%s\n' "$token" > /opt/vps-panel/tunnel.env
 chmod 600 /opt/vps-panel/tunnel.env 2>/dev/null || true
 cat > /etc/systemd/system/vps-tunnel.service <<SVCEOF
 [Unit]
-Description=VPS Panel Cloudflare Tunnel
+Description=Vps Panel Cloudflare Tunnel
 After=network-online.target
 Wants=network-online.target
 
@@ -3751,13 +3756,13 @@ echo "✔ 已全部卸载：本机的 Agent 和面板都移除了（其他机器
 }
 
 do_uninstall() {
-echo "卸载本机的 VPS Panel 组件："
-echo "  1) 卸载 Agent（采集端）"
-echo "  2) 卸载面板（保留数据，重装可恢复）"
-echo "  3) 卸载面板（连数据一起删，彻底清除）"
-echo "  4) 全部卸载：Agent + 面板（保留面板数据）"
-echo "  5) 全部卸载：Agent + 面板（连数据一起删，彻底清除）"
-echo "  0) 取消"
+echo "${C_MENU}卸载本机的 Vps Panel 组件：${C_RST}"
+echo "${C_MENU}  1) 卸载 Agent（采集端）${C_RST}"
+echo "${C_MENU}  2) 卸载面板（保留数据，重装可恢复）${C_RST}"
+echo "${C_MENU}  3) 卸载面板（连数据一起删，彻底清除）${C_RST}"
+echo "${C_MENU}  4) 全部卸载：Agent + 面板（保留面板数据）${C_RST}"
+echo "${C_MENU}  5) 全部卸载：Agent + 面板（连数据一起删，彻底清除）${C_RST}"
+echo "${C_MENU}  0) 取消${C_RST}"
 local c=""
 ask "输入数字：" c
 case "$c" in
@@ -3771,19 +3776,19 @@ esac
 }
 
 menu() {
-echo "VPS Panel 一键安装（版本 20261118.21）"
-echo "  1) 在本机安装面板（主控）"
-echo "  2) 给面板添加一台服务器（在面板机上运行）"
-echo "  3) 在本机安装采集端（Agent）"
-echo "  4) 服务器管理（子菜单：在面板机上运行）"
-echo "  5) 提醒推送设置（子菜单：在面板机上运行）"
-echo "  6) 面板外观设置（子菜单：在面板机上运行）"
-echo "  7) 数据备份与恢复（子菜单：在面板机上运行）"
-echo "  8) 卸载（Agent / 面板）"
-echo "  9) 绑定域名隧道（Cloudflare：在面板机上运行）"
-echo "  10) 修改面板登录名和密码（在面板机上运行）"
-echo "  11) 自动更新设置（仓库同步：在面板机上运行）"
-echo "  0) 退出"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261206）${C_RST}"
+echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
+echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
+echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
+echo "${C_MENU}  4) 服务器管理（子菜单：在面板机上运行）${C_RST}"
+echo "${C_MENU}  5) 提醒推送设置（子菜单：在面板机上运行）${C_RST}"
+echo "${C_MENU}  6) 面板外观设置（子菜单：在面板机上运行）${C_RST}"
+echo "${C_MENU}  7) 数据备份与恢复（子菜单：在面板机上运行）${C_RST}"
+echo "${C_MENU}  8) 卸载（Agent / 面板）${C_RST}"
+echo "${C_MENU}  9) 绑定域名隧道（Cloudflare：在面板机上运行）${C_RST}"
+echo "${C_MENU}  10) 修改面板登录名和密码（在面板机上运行）${C_RST}"
+echo "${C_MENU}  11) 自动更新设置（仓库同步：在面板机上运行）${C_RST}"
+echo "${C_MENU}  0) 退出${C_RST}"
 local choice=""
 ask "输入数字：" choice
 case "$choice" in
@@ -3807,6 +3812,7 @@ if test -f "$0"; then
     cp "$0" /usr/local/bin/vps 2>/dev/null || true
     chmod +x /usr/local/bin/vps 2>/dev/null || true
   fi
+  rm -f /usr/local/bin/corg 2>/dev/null || true
 fi
 
 case "${1:-menu}" in

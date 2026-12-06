@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VPS Panel —— 轻量服务器监控面板（服务端）
+Vps Panel —— 轻量服务器监控面板（服务端）
 设计原则：只有 Agent 主动上报，面板不向服务器下发任何命令，没有远程执行通道。
 仅使用 Python 标准库，无需 pip 安装任何东西。
 """
@@ -1041,7 +1041,7 @@ button{width:100%;margin-top:20px;padding:12px;border:0;border-radius:9px;backgr
 </head>
 <body>
 <form class="card" method="post" action="/login">
-<h1>VPS Panel 登录</h1>
+<h1>Vps Panel 登录</h1>
 <div class="err">__LOGIN_ERROR__</div>
 <label>用户名</label>
 <input name="username" autocomplete="username" autocapitalize="off" required>
@@ -1162,7 +1162,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _need_auth(self):
         self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="VPS Panel"')
+        self.send_header("WWW-Authenticate", 'Basic realm="Vps Panel"')
         self.end_headers()
 
     def _same_origin(self):
@@ -2061,7 +2061,7 @@ def main():
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "test-alert":
         cfg = load_config()
-        notify(cfg, "✅ VPS Panel 告警测试：能收到这条，说明推送通道配好了。")
+        notify(cfg, "✅ Vps Panel 告警测试：能收到这条，说明推送通道配好了。")
         print("测试告警已发出（发到哪个通道取决于 config.json 里 alerts 的配置）")
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "list":
@@ -2155,7 +2155,7 @@ def main():
     port = int(cfg.get("port", 25800))
     threading.Thread(target=alert_loop, args=(cfg,), daemon=True).start()
     httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print("VPS Panel 已启动: http://0.0.0.0:%d  (服务器 %d 台)" % (port, len(cfg.get("servers", []))))
+    print("Vps Panel 已启动: http://0.0.0.0:%d  (服务器 %d 台)" % (port, len(cfg.get("servers", []))))
     httpd.serve_forever()
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VPS Panel 采集端安装脚本：在每台被监控的服务器上以 root 运行一次。
+# Vps Panel 采集端安装脚本：在每台被监控的服务器上以 root 运行一次。
 # 用法：bash install-agent.sh http://面板地址:25800 这台机的Token
 set -e
 
@@ -44,7 +44,7 @@ chown root:root "$DEST/agent.conf" 2>/dev/null || true
 
 cat > /etc/systemd/system/vps-agent.service <<EOF
 [Unit]
-Description=VPS Panel Agent (metrics reporter, outbound only)
+Description=Vps Panel Agent (metrics reporter, outbound only)
 After=network.target
 
 [Service]

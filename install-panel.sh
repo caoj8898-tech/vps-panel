@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VPS Panel 面板端安装脚本：在选定的主控机上以 root 运行一次。
+# Vps Panel 面板端安装脚本：在选定的主控机上以 root 运行一次。
 # 用法：把 panel.py 和本脚本放在同一目录，执行 bash install-panel.sh
 set -e
 
@@ -38,7 +38,7 @@ fi
 
 cat > /etc/systemd/system/vps-panel.service <<EOF
 [Unit]
-Description=VPS Panel (server monitor dashboard)
+Description=Vps Panel (server monitor dashboard)
 After=network.target
 
 [Service]

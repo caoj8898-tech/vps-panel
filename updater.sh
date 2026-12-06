@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VPS Panel 自动更新器（Oracle 面板机专用）
+# Vps Panel 自动更新器（Oracle 面板机专用）
 # 由 GitHub webhook 触发（面板 _handle_github_webhook detached 启动），也可以手动跑。
 # 只做：从 GitHub 拉新文件 -> 校验 -> 备份 -> 替换 -> 重启 -> 健康检查 -> 失败回滚。
 # 面板本身不向任何服务器下命令；DediRock/CC 的 agent 是下次上报时自己从面板拉新版。
