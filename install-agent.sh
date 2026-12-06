@@ -16,6 +16,9 @@ if [ -z "$PANEL_URL" ]; then
   echo "不带 Token 也行：装完去面板批准绑定，它会自动领 Token（自动绑定模式）" >&2
   exit 1
 fi
+if [ -n "$TOKEN" ]; then
+  echo "注意：Token 是从命令行参数传入的，会留在 shell 历史里；下次建议不带 Token 安装，走自动绑定模式。" >&2
+fi
 
 # 依赖（已装会跳过）
 if command -v apt-get >/dev/null 2>&1; then
@@ -36,6 +39,8 @@ TOKEN=$TOKEN
 INTERVAL=60
 PING_TARGETS="电信|202.102.134.68,联通|210.21.196.6,移动|211.136.192.6"
 EOF
+chmod 600 "$DEST/agent.conf" 2>/dev/null || true
+chown root:root "$DEST/agent.conf" 2>/dev/null || true
 
 cat > /etc/systemd/system/vps-agent.service <<EOF
 [Unit]
@@ -47,6 +52,8 @@ Type=simple
 ExecStart=/usr/bin/env bash $DEST/agent.sh
 Restart=always
 RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target

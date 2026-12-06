@@ -65,7 +65,7 @@ else
 printf '%s' "$prompt"
 read -r val || true
 fi
-eval "$var=\"\$val\""
+printf -v "$var" '%s' "$val"
 }
 
 write_panel_py() {
@@ -115,6 +115,51 @@ def load_config():
 def save_config(cfg):
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
+    _harden_config_file()
+
+
+def _harden_config_file():
+    """config.json 只允许属主读写（600）：里面有面板密码、全部 Agent token、推送 token。"""
+    try:
+        os.chmod(CONFIG_PATH, 0o600)
+    except OSError:
+        pass
+    try:
+        os.chown(CONFIG_PATH, 0, 0)
+    except OSError:
+        pass
+
+
+def _hash_password(pwd):
+    """scrypt 哈希，格式 scrypt$<salt b64>$<hash b64>。只用标准库。"""
+    salt = os.urandom(16)
+    dk = hashlib.scrypt(str(pwd).encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return "scrypt$%s$%s" % (base64.b64encode(salt).decode("ascii"), base64.b64encode(dk).decode("ascii"))
+
+
+def _verify_password(pwd, stored):
+    """验密码：scrypt 哈希和旧明文都认。返回 (ok, is_legacy)。"""
+    stored = str(stored or "")
+    if stored.startswith("scrypt$"):
+        try:
+            _, salt_b64, hash_b64 = stored.split("$")
+            dk = hashlib.scrypt(str(pwd).encode("utf-8"), salt=base64.b64decode(salt_b64),
+                                n=16384, r=8, p=1, dklen=32)
+            return secrets.compare_digest(base64.b64encode(dk).decode("ascii"), hash_b64), False
+        except Exception:
+            return False, False
+    return secrets.compare_digest(str(pwd), stored), True
+
+
+def _migrate_password(cfg):
+    """旧明文密码改存 scrypt 哈希（只在还是明文时写一次）。"""
+    stored = str(cfg.get("dashboard_password", "") or "")
+    if stored and not stored.startswith("scrypt$"):
+        cfg["dashboard_password"] = _hash_password(stored)
+        try:
+            save_config(cfg)
+        except Exception:
+            pass
 
 
 _CFG_MTIME = {"t": None}
@@ -409,6 +454,13 @@ def alert_loop(cfg):
 # ---------- 登录失败计数 ----------
 LOGIN_FAILS = {}  # ip -> [ts, ...]（带错误密码的登录尝试）
 LOGIN_ALERTED = {}  # ip -> 上次提醒 ts
+LOGIN_LOCKED = {}  # ip -> 锁定到期的 ts（15 分钟内输错 5 次）
+PAIR_HITS = {}  # ip -> [ts, ...]（/api/pair 请求计数，1 分钟最多 10 次）
+
+
+def _login_locked_out(ip):
+    """同一 IP 15 分钟内输错 5 次就锁定登录（只拦登录，不改密码长度和会话时长）。"""
+    return int(time.time()) < LOGIN_LOCKED.get(ip, 0)
 
 
 # ---------- 流量周期（按重置日） ----------
@@ -787,6 +839,9 @@ function throttleBar(s) {
 function unthrottle(id) {
   fetch("/api/unthrottle", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ server_id: id }) }).then(function () { tick(); }).catch(function () {});
 }
+function esc(s) {
+  return String(s === null || s === undefined ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
 function render(servers) {
   document.getElementById("clock").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN");
   const onlineN = servers.filter(s => s.online).length;
@@ -795,22 +850,22 @@ function render(servers) {
   document.getElementById("summary").innerHTML =
     "<span>在线 <b>" + onlineN + " / " + servers.length + "</b></span>" +
     "<span>本月总流量 <b>" + fmtBytes(totalUsed) + "</b></span>" +
-    (near ? "<span>最近到期 <b>" + near.name + "</b>（" + (near.expire_days < 0 ? "已过期 " + (-near.expire_days) + " 天" : "剩 " + near.expire_days + " 天") + "）</span>" : "");
+    (near ? "<span>最近到期 <b>" + esc(near.name) + "</b>（" + (near.expire_days < 0 ? "已过期 " + (-near.expire_days) + " 天" : "剩 " + near.expire_days + " 天") + "）</span>" : "");
   document.getElementById("grid").innerHTML = servers.map(function (s) {
     const memPct = s.mem_total ? s.mem_used / s.mem_total * 100 : 0;
     const diskPct = s.disk_total ? s.disk_used / s.disk_total * 100 : 0;
     const modeName = { tx: "仅出站 (Tx)", rx: "仅入站 (Rx)", both: "双向", max: "双向取大" }[s.monthly.mode] || s.monthly.mode;
-    const tags = s.tags.map(t => '<span class="tag">' + t + '</span>').join("");
+    const tags = s.tags.map(t => '<span class="tag">' + esc(t) + '</span>').join("");
     const pills = (s.pings || []).map(function (p) {
-      if (p.ms === null || p.ms === undefined) return '<span class="pill none">' + p.label + ' 超时</span>';
+      if (p.ms === null || p.ms === undefined) return '<span class="pill none">' + esc(p.label) + ' 超时</span>';
       const cls = p.ms < 150 ? "good" : (p.ms < 280 ? "mid" : "bad");
-      return '<span class="pill ' + cls + '">' + p.label + ' ' + Math.round(p.ms) + 'ms</span>';
+      return '<span class="pill ' + cls + '">' + esc(p.label) + ' ' + Math.round(p.ms) + 'ms</span>';
     }).join("");
     const hasLoss = (s.pings || []).some(function (p) { return p.loss !== null && p.loss !== undefined; });
     const lossRow = (s.pings || []).map(function (p) {
-      if (p.loss === null || p.loss === undefined) return '<span class="lpill none">' + p.label + ' —</span>';
+      if (p.loss === null || p.loss === undefined) return '<span class="lpill none">' + esc(p.label) + ' —</span>';
       const cls = p.loss <= 0 ? "ok" : (p.loss <= 5 ? "mid" : "bad");
-      return '<span class="lpill ' + cls + '">' + p.label + ' ' + Math.round(p.loss) + '%</span>';
+      return '<span class="lpill ' + cls + '">' + esc(p.label) + ' ' + Math.round(p.loss) + '%</span>';
     }).join("");
     const tcpCls = (s.tcp_retrans === null || s.tcp_retrans === undefined) ? "none" : (s.tcp_retrans < 1 ? "ok" : (s.tcp_retrans <= 3 ? "mid" : "bad"));
     const tcpTxt = (s.tcp_retrans === null || s.tcp_retrans === undefined) ? "—" : Number(s.tcp_retrans).toFixed(1) + "%";
@@ -824,10 +879,10 @@ function render(servers) {
     const flagHtml = s.flag ? s.flag : (s.country && /^[a-z]{2}$/.test(s.country) ? "<img class=flagimg src=https://flagcdn.com/w80/" + s.country + ".png alt=" + s.country.toUpperCase() + ">" : "🖥️");
     return '<div class="card" data-id="' + s.id + '">' +
       '<div class="head"><span class="flag">' + flagHtml + '</span><span class="dot' + (s.online ? "" : " off") + '"></span>' +
-      '<span class="name">' + s.name + '</span><span class="uptime">⏱ ' + fmtUptime(s.uptime_sec) + '</span><span class="grip">⋮⋮</span></div>' +
-      (s.os ? '<div class="osline"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><rect x=\"5\" y=\"4\" width=\"14\" height=\"11\" rx=\"1.5\" fill=\"#333e4d\"/><rect x=\"6.8\" y=\"5.8\" width=\"10.4\" height=\"7.4\" fill=\"#a8c8e8\"/><rect x=\"3\" y=\"16.5\" width=\"18\" height=\"2.6\" rx=\"1.3\" fill=\"#7a8794\"/><rect x=\"10.4\" y=\"17.1\" width=\"3.2\" height=\"1.4\" rx=\"0.7\" fill=\"#5b6672\"/></svg>' + s.os + '</div>' : "") +
+      '<span class="name">' + esc(s.name) + '</span><span class="uptime">⏱ ' + fmtUptime(s.uptime_sec) + '</span><span class="grip">⋮⋮</span></div>' +
+      (s.os ? '<div class="osline"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><rect x=\"5\" y=\"4\" width=\"14\" height=\"11\" rx=\"1.5\" fill=\"#333e4d\"/><rect x=\"6.8\" y=\"5.8\" width=\"10.4\" height=\"7.4\" fill=\"#a8c8e8\"/><rect x=\"3\" y=\"16.5\" width=\"18\" height=\"2.6\" rx=\"1.3\" fill=\"#7a8794\"/><rect x=\"10.4\" y=\"17.1\" width=\"3.2\" height=\"1.4\" rx=\"0.7\" fill=\"#5b6672\"/></svg>' + esc(s.os) + '</div>' : "") +
       ((tags || expTag) ? '<div class="tags">' + tags + expTag + '</div>' : "") +
-      '<div class="row"><div class="lab"><span><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><g fill=\"#cea83c\"><rect x=\"5.9\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"5.9\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"0\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/></g><rect x=\"3.8\" y=\"3.8\" width=\"16.4\" height=\"16.4\" rx=\"2\" fill=\"#333e4d\"/><rect x=\"5.4\" y=\"5.4\" width=\"13.2\" height=\"1.8\" fill=\"#606f84\"/><rect x=\"7.8\" y=\"7.8\" width=\"8.4\" height=\"8.4\" fill=\"#70829a\"/><rect x=\"10\" y=\"10\" width=\"4\" height=\"4\" fill=\"#26313f\"/></svg>CPU (' + s.cores + 'C) ' + (s.cpu_model || "") + '</span><b>' + Number(s.cpu_pct).toFixed(1) + '%</b></div>' +
+      '<div class="row"><div class="lab"><span><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><g fill=\"#cea83c\"><rect x=\"5.9\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"5.9\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"0\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/></g><rect x=\"3.8\" y=\"3.8\" width=\"16.4\" height=\"16.4\" rx=\"2\" fill=\"#333e4d\"/><rect x=\"5.4\" y=\"5.4\" width=\"13.2\" height=\"1.8\" fill=\"#606f84\"/><rect x=\"7.8\" y=\"7.8\" width=\"8.4\" height=\"8.4\" fill=\"#70829a\"/><rect x=\"10\" y=\"10\" width=\"4\" height=\"4\" fill=\"#26313f\"/></svg>CPU (' + s.cores + 'C) ' + (esc(s.cpu_model || "")) + '</span><b>' + Number(s.cpu_pct).toFixed(1) + '%</b></div>' +
       '<div class="bar"><i class="' + barClass(s.cpu_pct) + '" style="width:' + Math.min(100, s.cpu_pct) + '%"></i></div></div>' +
       '<div class="row"><div class="lab"><span><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 15\" style=\"vertical-align:-2px;margin-right:4px\"><rect x=\"0\" y=\"0\" width=\"24\" height=\"11\" rx=\"1.5\" fill=\"#228b4c\"/><rect x=\"1.5\" y=\"1.5\" width=\"21\" height=\"1.6\" fill=\"#40aa64\"/><g fill=\"#212b37\"><rect x=\"2.2\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/><rect x=\"9.3\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/><rect x=\"16.4\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/></g><g fill=\"#4a5868\"><rect x=\"2.2\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/><rect x=\"9.3\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/><rect x=\"16.4\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/></g><g fill=\"#e3b341\"><rect x=\"2.1\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"6.7\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"15.9\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"20.4\" y=\"11\" width=\"2.2\" height=\"3.6\"/></g></svg>内存 ' + fmtBytes(s.mem_used) + '/' + fmtBytes(s.mem_total) + '</span><b>' + memPct.toFixed(1) + '%</b></div>' +
       '<div class="bar"><i class="' + barClass(memPct) + '" style="width:' + memPct + '%"></i></div></div>' +
@@ -835,7 +890,7 @@ function render(servers) {
       '<div class="bar"><i class="' + barClass(diskPct) + '" style="width:' + diskPct + '%"></i></div></div>' +
       '<div class="spark">' + sparkSVG(s.spark) + '</div>' +
       '<div class="net"><span>↓ <b>' + fmtSpeed(s.rx_speed) + '</b></span><span>↑ <b>' + fmtSpeed(s.tx_speed) + '</b></span>' +
-      (s.ip ? '<span>IP <b>' + s.ip + '</b></span>' : "") +
+      (s.ip ? '<span>IP <b>' + esc(s.ip) + '</b></span>' : "") +
       '<span style="margin-left:auto">Load <b>' + Number(s.load1).toFixed(2) + '</b> · TCP <b>' + s.tcp + '</b></span></div>' +
       '<div class="month"><span>月流量（' + modeName + '）</span><span><b>' + fmtBytes(s.monthly.used) + ' / ' + fmtBytes(s.monthly.quota) + ' (' + s.monthly.pct.toFixed(1) + '%)</b> · ' + s.monthly.days_left + ' 天后重置</span></div>' +
       throttleBar(s) +
@@ -852,14 +907,14 @@ function renderEvents(list) {
   if (!list || !list.length) { box.innerHTML = '<div class="ev">暂无事件</div>'; return; }
   box.innerHTML = list.map(function (e) {
     const t = new Date(e.ts * 1000).toLocaleString("zh-CN", { hour12: false });
-    return '<div class="ev"><span class="et">' + t + '</span>' + e.text + '</div>';
+    return '<div class="ev"><span class="et">' + t + '</span>' + esc(e.text) + '</div>';
   }).join("");
 }
 function renderPairing(list) {
   const bar = document.getElementById("pairbar");
   if (!list || !list.length) { bar.style.display = "none"; bar.innerHTML = ""; return; }
   bar.style.display = "block";
-  bar.innerHTML = "⏳ 有 <b>" + list.length + "</b> 台 Agent 在等绑定：" + list.map(x => x.hostname + "（" + x.ip + "）").join("、") + " —— 去面板机运行 setup.sh，在「服务器管理 → 待绑定的 Agent」里批准";
+  bar.innerHTML = "⏳ 有 <b>" + list.length + "</b> 台 Agent 在等绑定：" + list.map(x => esc(x.hostname) + "（" + esc(x.ip) + "）").join("、") + " —— 去面板机运行 setup.sh，在「服务器管理 → 待绑定的 Agent」里批准";
 }
 function tick() {
   if (editMode) return;
@@ -1124,10 +1179,15 @@ class Handler(BaseHTTPRequestHandler):
             form = {}
         user = (form.get("username") or [""])[0]
         pwd = (form.get("password") or [""])[0]
-        ok = user == self.cfg.get("dashboard_user", "admin") and secrets.compare_digest(pwd, self.cfg.get("dashboard_password", ""))
+        if _login_locked_out(self.client_address[0] if self.client_address else "?"):
+            return self._login_page("输错太多次，已临时锁定，请 15 分钟后再试")
+        pw_ok, legacy = _verify_password(pwd, self.cfg.get("dashboard_password", ""))
+        ok = user == self.cfg.get("dashboard_user", "admin") and pw_ok
         if not ok:
             self._note_login_fail()
             return self._login_page("用户名或密码不对，请重试")
+        if legacy:
+            _migrate_password(self.cfg)
         expiry = int(time.time()) + 90 * 24 * 3600
         token = self._session_token(user, expiry)
         self.send_response(302)
@@ -1145,9 +1205,14 @@ class Handler(BaseHTTPRequestHandler):
             user, _, pwd = base64.b64decode(auth[6:]).decode("utf-8").partition(":")
         except Exception:
             return False
-        ok = user == self.cfg.get("dashboard_user", "admin") and secrets.compare_digest(pwd, self.cfg.get("dashboard_password", ""))
+        if _login_locked_out(self.client_address[0] if self.client_address else "?"):
+            return False
+        pw_ok, legacy = _verify_password(pwd, self.cfg.get("dashboard_password", ""))
+        ok = user == self.cfg.get("dashboard_user", "admin") and pw_ok
         if not ok:
             self._note_login_fail()
+        elif legacy:
+            _migrate_password(self.cfg)
         return ok
 
     def _note_login_fail(self):
@@ -1157,6 +1222,8 @@ class Handler(BaseHTTPRequestHandler):
             fails = [t for t in LOGIN_FAILS.get(ip, []) if now - t < 600]
             fails.append(now)
             LOGIN_FAILS[ip] = fails
+            if len(fails) >= 5:
+                LOGIN_LOCKED[ip] = now + 900
             if len(fails) >= 5 and now - LOGIN_ALERTED.get(ip, 0) > 3600:
                 LOGIN_ALERTED[ip] = now
                 msg = "🔐 登录告警：有人从 %s 连续 %d 次输错面板密码（10 分钟内），请留意" % (ip, len(fails))
@@ -1170,6 +1237,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(401)
         self.send_header("WWW-Authenticate", 'Basic realm="VPS Panel"')
         self.end_headers()
+
+    def _same_origin(self):
+        """改状态的 POST 只接受同源请求：没带 Origin/Referer 的（curl、API 调用）放行，
+        带了的必须和 Host 一致，跨站页面带不上本面板的 Origin。"""
+        origin = self.headers.get("Origin", "") or self.headers.get("Referer", "")
+        if not origin:
+            return True
+        try:
+            host = urllib.parse.urlparse(origin).netloc
+        except Exception:
+            return False
+        return host == (self.headers.get("Host", "") or "")
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -1216,9 +1295,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._auth_ok():
                 return self._need_auth()
             conn = db()
-            rows = conn.execute("SELECT agent_id, hostname, ip, last_ts FROM pairing ORDER BY first_ts").fetchall()
+            rows = conn.execute("SELECT agent_id, hostname, ip, first_ts, last_ts FROM pairing ORDER BY first_ts").fetchall()
             conn.close()
-            data = [{"agent_id": r[0], "hostname": r[1], "ip": r[2], "last_ts": r[3]} for r in rows]
+            data = [{"agent_id": r[0], "hostname": r[1], "ip": r[2], "first_ts": r[3], "last_ts": r[4]} for r in rows]
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1289,8 +1368,16 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
         except Exception:
             return self._send_json({"status": "error"}, 400)
+        pair_ip = self.client_address[0] if self.client_address else ""
+        pair_now = int(time.time())
+        pair_hits = [t for t in PAIR_HITS.get(pair_ip, []) if pair_now - t < 60]
+        pair_hits.append(pair_now)
+        PAIR_HITS[pair_ip] = pair_hits
+        if len(pair_hits) > 10:
+            return self._send_json({"status": "error"}, 429)
         agent_id = str(payload.get("agent_id") or "").strip()
-        hostname = str(payload.get("hostname") or "").strip()[:64]
+        hostname = "".join(c for c in str(payload.get("hostname") or "").strip()[:64]
+                           if c.isalnum() or c in "._- ") or "?"
         valid = 8 <= len(agent_id) <= 64 and all(c.isalnum() or c in "-_" for c in agent_id)
         if not valid:
             return self._send_json({"status": "error"}, 400)
@@ -1353,6 +1440,10 @@ class Handler(BaseHTTPRequestHandler):
         want_repo = str(self.cfg.get("github_repo") or "caoj8898-tech/vps-panel")
         if repo and repo != want_repo:
             return self._send_json({"status": "ignored"})
+        branch = str(self.cfg.get("github_branch") or "main")
+        ref = str(data.get("ref") or "")
+        if ref and ref != "refs/heads/" + branch:
+            return self._send_json({"status": "ignored"})
         commit = str(data.get("after") or "")
         try:
             db_add_event("", "update", "📦 仓库有新推送（%s），开始自动同步…" % (commit[:7] if commit else "?"))
@@ -1368,6 +1459,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?")[0]
         maybe_reload_config(self.cfg)
+        try:
+            _clen = int(self.headers.get("Content-Length", 0) or 0)
+        except Exception:
+            _clen = 0
+        if _clen > 1048576:
+            self.send_response(413)
+            self.end_headers()
+            return
         if path == "/login":
             return self._handle_login()
         if path == "/api/pair":
@@ -1375,6 +1474,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/order":
             if not self._auth_ok():
                 return self._need_auth()
+            if not self._same_origin():
+                return self._send_json({"status": "error"}, 403)
             try:
                 length = int(self.headers.get("Content-Length", 0))
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -1394,6 +1495,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/unthrottle":
             if not self._auth_ok():
                 return self._need_auth()
+            if not self._same_origin():
+                return self._send_json({"status": "error"}, 403)
             try:
                 length = int(self.headers.get("Content-Length", 0))
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -1488,10 +1591,12 @@ def add_server(server_id, name, country="", quota_gb="0", net_mode="tx", reset_d
         rd = 1
     if rd < 1 or rd > 28:
         rd = 1
+    _is_new_cfg = not os.path.exists(CONFIG_PATH)
+    _new_pwd = secrets.token_urlsafe(12) if _is_new_cfg else ""
     cfg = load_config() if os.path.exists(CONFIG_PATH) else {
         "port": 25800,
         "dashboard_user": "admin",
-        "dashboard_password": secrets.token_urlsafe(12),
+        "dashboard_password": _new_pwd,
         "servers": [],
     }
     token = secrets.token_urlsafe(24)
@@ -1500,12 +1605,17 @@ def add_server(server_id, name, country="", quota_gb="0", net_mode="tx", reset_d
         "flag": "", "country": cc, "tags": [], "quota_gb": q, "reset_day": rd, "net_mode": mode,
         "expire_date": exp, "last_ip": "",
     })
+    if _new_pwd:
+        cfg["dashboard_password"] = _hash_password(_new_pwd)
     save_config(cfg)
     mode_cn = {"tx": "仅出站", "both": "双向", "rx": "仅入站", "max": "双向取大"}.get(mode, mode)
     print("已添加服务器:", server_id, name)
-    print("该服务器的 Agent Token:", token)
+    print("该服务器的 Agent Token:", token, "（只显示这一次，请立即记好；之后可用自动绑定模式，不用再粘贴 Token）")
     print("流量设置: 上限 %s GB | 计费 %s | 每月 %s 号重置%s" % (q, mode_cn, rd, (" | 到期 " + exp) if exp else ""))
-    print("面板登录: 用户", cfg.get("dashboard_user", "admin"), "密码", cfg.get("dashboard_password"))
+    if _new_pwd:
+        print("面板登录: 用户", cfg.get("dashboard_user", "admin"), "密码", _new_pwd, "（只显示这一次，请立即记好）")
+    else:
+        print("面板登录: 用户", cfg.get("dashboard_user", "admin"), "密码", _mask(cfg.get("dashboard_password")))
 
 
 def list_servers():
@@ -1806,7 +1916,7 @@ def set_login(user, pwd):
         print("密码太长：最多 64 位")
         return
     cfg["dashboard_user"] = user
-    cfg["dashboard_password"] = pwd
+    cfg["dashboard_password"] = _hash_password(pwd)
     save_config(cfg)
     print("已修改面板登录：登录名「%s」，密码已更新（%s）。不用重启面板，浏览器会要求用新登录名和密码重新登录" % (user, _mask(pwd)))
 
@@ -1945,13 +2055,14 @@ def set_reset(server_id, day_str):
 
 def pair_list():
     conn = db()
-    rows = conn.execute("SELECT agent_id, hostname, ip, last_ts FROM pairing ORDER BY first_ts").fetchall()
+    rows = conn.execute("SELECT agent_id, hostname, ip, first_ts, last_ts FROM pairing ORDER BY first_ts").fetchall()
     conn.close()
     if not rows:
         print("（没有等待绑定的 Agent）")
         return
     for r in rows:
-        print("%s | %s | %s" % (r[0], r[1] or "?", r[2] or "?"))
+        first = datetime.fromtimestamp(r[3]).strftime("%m-%d %H:%M") if r[3] else "?"
+        print("%s | %s | %s | 首次出现 %s" % (r[0], r[1] or "?", r[2] or "?", first))
 
 
 def pair_approve(agent_id, server_id):
@@ -2105,6 +2216,10 @@ def main():
         pair_reject(sys.argv[2])
         return
     cfg = load_config()
+    try:
+        _migrate_password(cfg)
+    except Exception:
+        pass
     Handler.cfg = cfg
     try:
         _CFG_MTIME["t"] = os.path.getmtime(CONFIG_PATH)
@@ -2132,6 +2247,7 @@ set -u
 
 CONF="${VPS_AGENT_CONF:-${CORG_AGENT_CONF:-/opt/vps-agent/agent.conf}}"
 [ -f "$CONF" ] && . "$CONF"
+[ -f "$CONF" ] && chmod 600 "$CONF" 2>/dev/null || true
 PANEL_URL="${PANEL_URL:-}"
 TOKEN="${TOKEN:-}"
 INTERVAL="${INTERVAL:-60}"
@@ -2406,6 +2522,25 @@ panel_host() {
   printf '%s' "$PANEL_URL" | sed -e 's#^[a-zA-Z]*://##' -e 's#/.*##' -e 's#:.*##'
 }
 
+panel_port() {
+  # 面板地址里的端口：没写端口时 https 默认 443、http 默认 80
+  local rest port
+  rest=${PANEL_URL#*://}
+  rest=${rest%%/*}
+  case "$rest" in
+    *:*)
+      port=${rest##*:}
+      ;;
+    *)
+      case "$PANEL_URL" in
+        https://*) port=443 ;;
+        *) port=80 ;;
+      esac
+      ;;
+  esac
+  printf '%s' "$port"
+}
+
 panel_ips() {
   local host ips
   host=$(panel_host)
@@ -2463,7 +2598,7 @@ apply_cutoff() {
   iptables -A VPS_CUTOFF -p tcp --dport 53 -j ACCEPT
   ips=$(panel_ips)
   for ip in $ips; do
-    iptables -A VPS_CUTOFF -d "$ip" -p tcp --dport 443 -j ACCEPT
+    iptables -A VPS_CUTOFF -d "$ip" -p tcp --dport "$(panel_port)" -j ACCEPT
   done
   iptables -A VPS_CUTOFF -j DROP
   iptables -C OUTPUT -j VPS_CUTOFF 2>/dev/null || iptables -I OUTPUT 1 -j VPS_CUTOFF
@@ -2607,12 +2742,16 @@ collect_and_send() {
     "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$osname" "$vrx" "$vtx" "$tstate" "$AGENT_SHA")
 
   local resp rc
-  resp=$(curl -s -m 10 -X POST \
-    -H "X-Token: $TOKEN" \
+  local hdrf
+  hdrf=$(mktemp)
+  chmod 600 "$hdrf" 2>/dev/null || true
+  printf 'header = "X-Token: %s"\n' "$TOKEN" > "$hdrf"
+  resp=$(curl -s -m 10 -X POST -K "$hdrf" \
     -H "Content-Type: application/json" \
     --data "$json" \
     "$PANEL_URL/api/report" 2>/dev/null)
   rc=$?
+  rm -f "$hdrf"
   reconcile_throttle "$resp" "$rc"
   check_update "$resp"
 }
@@ -2632,12 +2771,21 @@ check_update() {
   case "$url" in
     /*) url="$PANEL_URL$url";;
   esac
+  case "$url" in
+    https://*|http://127.0.0.1*|http://localhost*|http://\[::1\]*) ;;
+    *) echo "自动更新：面板地址不是 HTTPS（且不是本机），拒绝更新（请把 PANEL_URL 改成 https 隧道地址）" >&2; return;;
+  esac
   tmp="$(dirname "$CONF")/agent.new"
-  if ! curl -fsSL -m 30 -H "X-Agent-Token: $TOKEN" -o "$tmp" "$url" 2>/dev/null; then
+  local hdrf
+  hdrf=$(mktemp)
+  chmod 600 "$hdrf" 2>/dev/null || true
+  printf 'header = "X-Agent-Token: %s"\n' "$TOKEN" > "$hdrf"
+if ! curl -fsSL -m 30 -K "$hdrf" -o "$tmp" "$url" 2>/dev/null; then
     echo "自动更新：下载失败，跳过" >&2
-    rm -f "$tmp"
+    rm -f "$tmp" "$hdrf"
     return
   fi
+  rm -f "$hdrf"
   new_sha=$(sha256sum "$tmp" 2>/dev/null | cut -d' ' -f1)
   if [ "$new_sha" != "$want_sha" ]; then
     echo "自动更新：校验和不符，跳过（不要这个文件）" >&2
@@ -2747,7 +2895,14 @@ fi
 
 # 1) 拉新文件（私有仓库用 token；公开仓库不用）
 AUTH=()
-if [ -n "$TOKEN" ]; then AUTH=(-H "Authorization: Bearer $TOKEN"); fi
+AUTH_CFG=""
+if [ -n "$TOKEN" ]; then
+  AUTH_CFG="$(mktemp)"
+  chmod 600 "$AUTH_CFG" 2>/dev/null || true
+  printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > "$AUTH_CFG"
+  AUTH=(--config "$AUTH_CFG")
+fi
+trap '[ -n "$AUTH_CFG" ] && rm -f "$AUTH_CFG"' EXIT
 TMPD="$(mktemp -d)"
 if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/panel.py" "$RAW_BASE/$REPO/$BRANCH/panel.py"; then
   log "下载 panel.py 失败"
@@ -2843,6 +2998,7 @@ lp=""
 fi
 fi
 VPS_NEW_USER="${lu:-admin}" VPS_NEW_PASS="$lp" python3 -c "import json,secrets,os; u=os.environ.get('VPS_NEW_USER') or 'admin'; p=os.environ.get('VPS_NEW_PASS') or secrets.token_urlsafe(12); cfg={'port':25800,'dashboard_user':u,'dashboard_password':p,'servers':[],'alerts':{'enabled':True,'traffic_thresholds':[80,90,100],'offline_minutes':5,'telegram':{'bot_token':'','chat_id':''},'serverchan_sendkey':'','webhook_url':''}}; open('/opt/vps-panel/config.json','w',encoding='utf-8').write(json.dumps(cfg,ensure_ascii=False,indent=2)); print('面板登录已设置：用户',u,'| 密码',(p if not os.environ.get('VPS_NEW_PASS') else '你刚设置的那一个'))"
+chmod 600 /opt/vps-panel/config.json 2>/dev/null || true
 else
 echo "已有 config.json，保留原配置（密码在文件里）"
 fi
@@ -2857,6 +3013,8 @@ WorkingDirectory=/opt/vps-panel
 ExecStart=/usr/bin/python3 /opt/vps-panel/panel.py
 Restart=always
 RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
@@ -2868,7 +3026,7 @@ local ip
 ip=$(curl -s -m 5 ifconfig.me || echo "本机IP")
 echo ""
 echo "✅ 面板已启动：http://$ip:25800 （登录名和密码见上方或 config.json）"
-echo "⚠ 记得在云厂商防火墙/安全组放行 25800 端口"
+echo "⚠ 建议走 Cloudflare 隧道域名访问，不要放行 25800 端口裸奔（主菜单里有隧道绑定）"
 echo "下一步在本机给每台被监控服务器建档：bash setup.sh add oracle-ram 甲骨文-RAM"
 install_shortcut
 }
@@ -2912,6 +3070,7 @@ INTERVAL=60
 AUTO_UPDATE=1
 PING_TARGETS="电信|202.102.134.68,联通|210.21.196.6,移动|211.136.192.6"
 CONFEOF
+chmod 600 "$DEST_AGENT/agent.conf" 2>/dev/null || true
 cat > /etc/systemd/system/vps-agent.service <<'SVCEOF'
 [Unit]
 Description=VPS Panel Agent (metrics reporter, outbound only)
@@ -2922,6 +3081,8 @@ Type=simple
 ExecStart=/usr/bin/env bash /opt/vps-agent/agent.sh
 Restart=always
 RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
@@ -3385,9 +3546,10 @@ do_export() {
 need_root
 local f="/opt/vps-panel-backup-$(date +%Y-%m-%d_%H%M%S).tar.gz"
 if tar -czf "$f" -C /opt vps-panel 2>/dev/null; then
+chmod 600 "$f" 2>/dev/null || true
 echo "✅ 备份已导出：$f"
 echo "导出日期：$(date +%Y-%m-%d)，大小：$(du -h "$f" | cut -f1)"
-echo "里面是面板的全部配置和历史数据。把这个文件再存一份到别的地方（网盘、自己电脑），才算真备份。"
+echo "里面是面板的全部配置和历史数据（含凭证，已设为仅 root 可读）。把这个文件再存一份到别的地方（自己电脑），才算真备份；不要传到公开网盘。"
 else
 echo "导出失败，请确认 /opt/vps-panel 存在" >&2
 fi
@@ -3426,6 +3588,10 @@ if ! tar -tzf "$target" 2>/dev/null | grep -q "vps-panel/config.json"; then
 echo "这个文件不像面板备份（里面没有 vps-panel/config.json），已取消" >&2
 return
 fi
+if tar -tzf "$target" 2>/dev/null | grep -Eq '(^|/)\.\.(/|$)|^/'; then
+echo "这个备份文件里有可疑路径（../ 或绝对路径），为安全起见已取消" >&2
+return
+fi
 echo "⚠️ 恢复会把面板现在的数据（服务器档案、历史流量、提醒设置）全部换成这个备份里的状态：$target"
 local yn=""
 ask "确定恢复吗？(y/N)：" yn
@@ -3435,6 +3601,7 @@ y|Y) ;;
 esac
 echo "先自动备份一份当前数据（恢复错了还能退回来）…"
 tar -czf "/opt/vps-panel-backup-$(date +%Y-%m-%d_%H%M%S)-before-restore.tar.gz" -C /opt vps-panel 2>/dev/null
+chmod 600 /opt/vps-panel-backup-*-before-restore.tar.gz 2>/dev/null || true
 systemctl stop vps-panel 2>/dev/null
 tar -xzf "$target" -C /opt
 systemctl start vps-panel 2>/dev/null
@@ -3498,6 +3665,8 @@ fi
 systemctl stop vps-tunnel 2>/dev/null || true
 local cfbin=""
 cfbin=$(command -v cloudflared)
+printf 'TUNNEL_TOKEN=%s\n' "$token" > /opt/vps-panel/tunnel.env
+chmod 600 /opt/vps-panel/tunnel.env 2>/dev/null || true
 cat > /etc/systemd/system/vps-tunnel.service <<SVCEOF
 [Unit]
 Description=VPS Panel Cloudflare Tunnel
@@ -3506,7 +3675,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=$cfbin --no-autoupdate tunnel run --token $token
+EnvironmentFile=/opt/vps-panel/tunnel.env
+ExecStart=$cfbin --no-autoupdate tunnel run --token \${TUNNEL_TOKEN}
 Restart=always
 RestartSec=5
 
@@ -3601,7 +3771,7 @@ esac
 }
 
 menu() {
-echo "VPS Panel 一键安装（版本 20261118.20）"
+echo "VPS Panel 一键安装（版本 20261118.21）"
 echo "  1) 在本机安装面板（主控）"
 echo "  2) 给面板添加一台服务器（在面板机上运行）"
 echo "  3) 在本机安装采集端（Agent）"

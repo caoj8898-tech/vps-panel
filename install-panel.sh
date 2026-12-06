@@ -31,7 +31,9 @@ if [ ! -f "$DEST/config.json" ]; then
   }
 }
 EOF
-  echo "已生成面板登录密码：$PASS （请记好，也保存在 $DEST/config.json 里）"
+  chmod 600 "$DEST/config.json" 2>/dev/null || true
+  chown root:root "$DEST/config.json" 2>/dev/null || true
+  echo "已生成面板登录密码：$PASS （只显示这一次，请立即记好；config.json 里只存密码哈希，丢了只能重置）"
 fi
 
 cat > /etc/systemd/system/vps-panel.service <<EOF
@@ -45,6 +47,8 @@ WorkingDirectory=$DEST
 ExecStart=/usr/bin/python3 $DEST/panel.py
 Restart=always
 RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
@@ -56,7 +60,7 @@ systemctl restart vps-panel
 
 echo ""
 echo "面板已启动，监听端口 25800。"
-echo "记得在云厂商防火墙/安全组放行 25800 端口。"
+echo "建议走 Cloudflare 隧道域名访问，不要在云厂商防火墙/安全组放行 25800 端口裸奔（setup.sh 里有隧道绑定菜单）。"
 echo "下一步：添加被监控的服务器（每台执行一次，记下它给出的 Token）："
 echo "  cd $DEST && python3 panel.py add-server oracle-ram 甲骨文-RAM"
 echo "然后在每台被监控机上运行 install-agent.sh 进行接入。"

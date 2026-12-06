@@ -5,6 +5,7 @@ set -u
 
 CONF="${VPS_AGENT_CONF:-${CORG_AGENT_CONF:-/opt/vps-agent/agent.conf}}"
 [ -f "$CONF" ] && . "$CONF"
+[ -f "$CONF" ] && chmod 600 "$CONF" 2>/dev/null || true
 PANEL_URL="${PANEL_URL:-}"
 TOKEN="${TOKEN:-}"
 INTERVAL="${INTERVAL:-60}"
@@ -279,6 +280,25 @@ panel_host() {
   printf '%s' "$PANEL_URL" | sed -e 's#^[a-zA-Z]*://##' -e 's#/.*##' -e 's#:.*##'
 }
 
+panel_port() {
+  # 面板地址里的端口：没写端口时 https 默认 443、http 默认 80
+  local rest port
+  rest=${PANEL_URL#*://}
+  rest=${rest%%/*}
+  case "$rest" in
+    *:*)
+      port=${rest##*:}
+      ;;
+    *)
+      case "$PANEL_URL" in
+        https://*) port=443 ;;
+        *) port=80 ;;
+      esac
+      ;;
+  esac
+  printf '%s' "$port"
+}
+
 panel_ips() {
   local host ips
   host=$(panel_host)
@@ -336,7 +356,7 @@ apply_cutoff() {
   iptables -A VPS_CUTOFF -p tcp --dport 53 -j ACCEPT
   ips=$(panel_ips)
   for ip in $ips; do
-    iptables -A VPS_CUTOFF -d "$ip" -p tcp --dport 443 -j ACCEPT
+    iptables -A VPS_CUTOFF -d "$ip" -p tcp --dport "$(panel_port)" -j ACCEPT
   done
   iptables -A VPS_CUTOFF -j DROP
   iptables -C OUTPUT -j VPS_CUTOFF 2>/dev/null || iptables -I OUTPUT 1 -j VPS_CUTOFF
@@ -480,12 +500,16 @@ collect_and_send() {
     "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$osname" "$vrx" "$vtx" "$tstate" "$AGENT_SHA")
 
   local resp rc
-  resp=$(curl -s -m 10 -X POST \
-    -H "X-Token: $TOKEN" \
+  local hdrf
+  hdrf=$(mktemp)
+  chmod 600 "$hdrf" 2>/dev/null || true
+  printf 'header = "X-Token: %s"\n' "$TOKEN" > "$hdrf"
+  resp=$(curl -s -m 10 -X POST -K "$hdrf" \
     -H "Content-Type: application/json" \
     --data "$json" \
     "$PANEL_URL/api/report" 2>/dev/null)
   rc=$?
+  rm -f "$hdrf"
   reconcile_throttle "$resp" "$rc"
   check_update "$resp"
 }
@@ -505,12 +529,21 @@ check_update() {
   case "$url" in
     /*) url="$PANEL_URL$url";;
   esac
+  case "$url" in
+    https://*|http://127.0.0.1*|http://localhost*|http://\[::1\]*) ;;
+    *) echo "自动更新：面板地址不是 HTTPS（且不是本机），拒绝更新（请把 PANEL_URL 改成 https 隧道地址）" >&2; return;;
+  esac
   tmp="$(dirname "$CONF")/agent.new"
-  if ! curl -fsSL -m 30 -H "X-Agent-Token: $TOKEN" -o "$tmp" "$url" 2>/dev/null; then
+  local hdrf
+  hdrf=$(mktemp)
+  chmod 600 "$hdrf" 2>/dev/null || true
+  printf 'header = "X-Agent-Token: %s"\n' "$TOKEN" > "$hdrf"
+if ! curl -fsSL -m 30 -K "$hdrf" -o "$tmp" "$url" 2>/dev/null; then
     echo "自动更新：下载失败，跳过" >&2
-    rm -f "$tmp"
+    rm -f "$tmp" "$hdrf"
     return
   fi
+  rm -f "$hdrf"
   new_sha=$(sha256sum "$tmp" 2>/dev/null | cut -d' ' -f1)
   if [ "$new_sha" != "$want_sha" ]; then
     echo "自动更新：校验和不符，跳过（不要这个文件）" >&2

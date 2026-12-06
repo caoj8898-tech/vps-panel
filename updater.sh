@@ -45,7 +45,14 @@ fi
 
 # 1) 拉新文件（私有仓库用 token；公开仓库不用）
 AUTH=()
-if [ -n "$TOKEN" ]; then AUTH=(-H "Authorization: Bearer $TOKEN"); fi
+AUTH_CFG=""
+if [ -n "$TOKEN" ]; then
+  AUTH_CFG="$(mktemp)"
+  chmod 600 "$AUTH_CFG" 2>/dev/null || true
+  printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > "$AUTH_CFG"
+  AUTH=(--config "$AUTH_CFG")
+fi
+trap '[ -n "$AUTH_CFG" ] && rm -f "$AUTH_CFG"' EXIT
 TMPD="$(mktemp -d)"
 if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/panel.py" "$RAW_BASE/$REPO/$BRANCH/panel.py"; then
   log "下载 panel.py 失败"
