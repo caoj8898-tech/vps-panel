@@ -1,6 +1,6 @@
 # Vps Panel —— 定制服务器监控面板
 
-> v20261206：显示调整版（菜单黄字加粗、改名 Vps Panel、快捷命令 vps），功能与 v20261118.21 相同。
+> v20261208：单位改成十进制（KB/MB/GB/TB，1000 进制；流量、内存、磁盘、速率全改），配额按十进制 GB 计。
 
 照着参考图做的卡片式面板：CPU/内存/磁盘进度条、实时上下行速率、负载、TCP 连接数、
 月流量（可配仅出站/入站/双向）+ 配额 + 重置倒计时、三网延迟（电信/联通/移动）、24 小时 SLA 小格子。
@@ -47,7 +47,7 @@ bash install-panel.sh
 
 ```bash
 cd /opt/vps-panel
-python3 panel.py add-server oracle-ram 甲骨文-RAM us 10240 tx 1 2027-11-18
+python3 panel.py add-server oracle-ram 甲骨文-RAM us 10000 tx 1 2027-11-18
 python3 panel.py add-server oracle-amd 甲骨文-AMD
 ```
 
@@ -88,8 +88,8 @@ bash install-agent.sh http://主控机IP:25800
 ```bash
 cd /opt/vps-panel
 python3 panel.py list                                  # 看每台的 id 和当前设置
-python3 panel.py set-quota oracle-ram 10240 tx         # 只改这一台：上限 10240 GB，仅出站
-python3 panel.py set-quota dedirock-la 2048 both       # 只改这一台：上限 2048 GB，双向
+python3 panel.py set-quota oracle-ram 10000 tx         # 只改这一台：上限 10000 GB，仅出站
+python3 panel.py set-quota dedirock-la 2000 both       # 只改这一台：上限 2000 GB，双向
 python3 panel.py set-country cc us                     # 只改这一台：国家代码（卡片上的国旗；自动识别不到时手动设）
 python3 panel.py set-offset dedirock-la 85.84          # 只改这一台：本月已用流量起点（填服务商控制台的数字，只对当前周期有效）
 python3 panel.py set-reset dedirock-la 25              # 只改这一台：每月几号重置流量（和服务商的计费周期对齐，1-28；改完再用 set-offset 补一次已用）
@@ -115,7 +115,7 @@ python3 panel.py remove-server oracle-ram              # 删掉这一台（连�
   "flag": "",
   "country": "us",
   "tags": ["ARM", "Oracle"],
-  "quota_gb": 10240,
+  "quota_gb": 10000,
   "reset_day": 15,
   "net_mode": "tx",
   "expire_date": "2027-11-18"
@@ -123,7 +123,7 @@ python3 panel.py remove-server oracle-ram              # 删掉这一台（连�
 ```
 
 - `country`：两位国家代码（us / jp / cn …），卡片左上角会显示对应国旗图片（Windows 上也能正常显示）。建档时可直接填；留空的话 Agent 首次上报时会自动识别本机出口 IP 的国家。`flag` 是手动覆盖项（在这里填了 emoji 就优先显示它），一般留空即可
-- `quota_gb`：月流量配额，甲骨文免费机填 10240（10 TB），DediRock 填 2048
+- `quota_gb`：月流量配额，甲骨文免费机填 10000（10 TB），DediRock 填 2000
 - `reset_day`：每月几号重置流量，填这台机的购买日（几号买的填几号）
 - `net_mode`：`tx` 仅出站（和参考图一样）、`rx` 仅入站、`both` 双向合计、`max` 双向取大
 - 改完自动生效，不用重启面板（面板会自己重读配置）

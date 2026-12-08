@@ -297,9 +297,9 @@ def db_sla(server_id, now_ts):
 # ---------- 告警推送 ----------
 def fmt_gb(n):
     n = float(n)
-    if n < 10 * 1024 * 1024:
-        return "%.1f MiB" % (n / (1024 ** 2))
-    return "%.2f GiB" % (n / (1024 ** 3))
+    if n < 10 * 1000 * 1000:
+        return "%.1f MB" % (n / (1000 ** 2))
+    return "%.2f GB" % (n / (1000 ** 3))
 
 
 def alert_sent(key):
@@ -376,7 +376,7 @@ def check_alerts(cfg):
         sid = srv["id"]
         name = srv.get("name", sid)
         # 流量阈值：每个阈值每个周期只发一次
-        quota = float(srv.get("quota_gb", 0)) * (1024 ** 3)
+        quota = float(srv.get("quota_gb", 0)) * (1000 ** 3)
         if quota > 0:
             ps = period_start(now_dt, srv.get("reset_day", 1))
             pkey = ps.strftime("%Y-%m-%d")
@@ -564,7 +564,7 @@ def throttle_instruction(srv, now):
     pkey = period_start(now_dt, rd).strftime("%Y-%m-%d")
     mrx, mtx = db_get_monthly(srv["id"], pkey)
     used = monthly_used(srv, pkey, mrx, mtx)
-    quota = float(srv.get("quota_gb", 0)) * (1024 ** 3)
+    quota = float(srv.get("quota_gb", 0)) * (1000 ** 3)
     pct = (used / quota * 100) if quota > 0 else 0.0
     th = srv.get("throttle") or {}
     co = srv.get("cutoff") or {}
@@ -599,7 +599,7 @@ def server_view(srv, now):
     mrx, mtx = db_get_monthly(srv["id"], ps.strftime("%Y-%m-%d"))
     mode = srv.get("net_mode", "tx")
     used = monthly_used(srv, ps.strftime("%Y-%m-%d"), mrx, mtx)
-    quota = float(srv.get("quota_gb", 0)) * (1024 ** 3)
+    quota = float(srv.get("quota_gb", 0)) * (1000 ** 3)
     sla_pct, sla_blocks = db_sla(srv["id"], now) if last_ts else (0.0, [None] * 48)
     exp = (srv.get("expire_date") or "").strip()
     exp_days = None
@@ -809,15 +809,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <script>
 function fmtBytes(n, dec) {
   if (n === null || n === undefined) return "-";
-  const u = ["B", "KiB", "MiB", "GiB", "TiB"];
+  const u = ["B", "KB", "MB", "GB", "TB"];
   let i = 0; n = Number(n);
-  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
   return n.toFixed(dec === undefined ? (i === 0 ? 0 : 2) : dec) + " " + u[i];
 }
 function fmtSpeed(n) {
-  const u = ["B/s", "KiB/s", "MiB/s", "GiB/s"];
+  const u = ["B/s", "KB/s", "MB/s", "GB/s"];
   let i = 0; n = Number(n || 0);
-  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
   return (i === 0 ? Math.round(n) : n.toFixed(1)) + " " + u[i];
 }
 function fmtUptime(s) {
@@ -897,7 +897,7 @@ function render(servers) {
       '<div class="net"><span>↓ <b>' + fmtSpeed(s.rx_speed) + '</b></span><span>↑ <b>' + fmtSpeed(s.tx_speed) + '</b></span>' +
       (s.ip ? '<span>IP <b>' + esc(s.ip) + '</b></span>' : "") +
       '<span style="margin-left:auto">Load <b>' + Number(s.load1).toFixed(2) + '</b> · TCP <b>' + s.tcp + '</b></span></div>' +
-      '<div class="month"><span>月流量（' + modeName + '）</span><span><b>' + fmtBytes(s.monthly.used) + ' / ' + fmtBytes(s.monthly.quota) + ' (' + s.monthly.pct.toFixed(1) + '%)</b> · ' + s.monthly.days_left + ' 天后重置</span></div>' +
+      '<div class="month"><span>月流量（' + modeName + '）</span><span><b' + (s.monthly.pct >= 80 ? ' style=\"color:#dd3a2e\"' : '') + '>' + fmtBytes(s.monthly.used) + ' / ' + fmtBytes(s.monthly.quota) + ' (' + s.monthly.pct.toFixed(1) + '%)</b> · ' + s.monthly.days_left + ' 天后重置</span></div>' +
       throttleBar(s) +
       (pills ? '<div class="pings"><span class="lab">延迟</span>' + pills + '</div>' : "") +
       (hasLoss ? '<div class="lossrow"><span class="lab">丢包</span>' + lossRow + '</div>' : "") +
@@ -2029,7 +2029,7 @@ def set_offset(server_id, gb_str):
     for s in cfg.get("servers", []):
         if s.get("id") == server_id:
             ps = period_start(datetime.fromtimestamp(time.time()), s.get("reset_day", 1))
-            s["used_offset"] = int(round(gb * (1024 ** 3)))
+            s["used_offset"] = int(round(gb * (1000 ** 3)))
             s["used_offset_period"] = ps.strftime("%Y-%m-%d")
             save_config(cfg)
             print("已设置：%s 本周期已用流量起点为 %s（只对当前周期有效，下个周期自动清零）" % (server_id, fmt_gb(s["used_offset"])))
@@ -3110,7 +3110,7 @@ local id="${1:-}" name="${2:-}" cc="${3:-}" gb="${4:-}" mode="${5:-}" rd="${6:-}
 test -z "$id" && ask "服务器 ID（英文，如 oracle-ram）：" id
 test -z "$name" && ask "显示名称（如 甲骨文-RAM）：" name
 test -z "$cc" && ask "国家代码（两位，如 US/JP/CN，留空则由 Agent 自动识别）：" cc
-test -z "$gb" && ask "流量上限（GB，如 2048 是 2T，10240 是 10T；回车=0 不设上限）：" gb
+test -z "$gb" && ask "流量上限（GB，如 2000 是 2T，10000 是 10T；回车=0 不设上限）：" gb
 test -z "$gb" && gb="0"
 if test -z "$mode"; then
 echo "${C_MENU}计费方式：1) 仅出站（甲骨文这种）  2) 双向（入+出合计）${C_RST}"
@@ -3145,7 +3145,7 @@ echo "没有这个序号，重新选"
 continue
 fi
 local gb=""
-ask "$sid 的流量上限（GB，如 2048 是 2T，10240 是 10T）：" gb
+ask "$sid 的流量上限（GB，如 2000 是 2T，10000 是 10T）：" gb
 test -z "$gb" && continue
 local mc="" mode="tx"
 echo "${C_MENU}计费方式：1) 仅出站（甲骨文这种）  2) 双向（入+出合计）${C_RST}"
@@ -3776,7 +3776,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261206）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261208）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
