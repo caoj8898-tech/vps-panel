@@ -2921,6 +2921,18 @@ if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/agent.sh" "$RAW_BASE/$REPO/$BRANCH/
   rm -rf "$TMPD"
   exit 1
 fi
+if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/setup.sh" "$RAW_BASE/$REPO/$BRANCH/setup.sh"; then
+  log "下载 setup.sh 失败"
+  write_status failed "下载 setup.sh 失败"
+  rm -rf "$TMPD"
+  exit 1
+fi
+if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/updater.sh" "$RAW_BASE/$REPO/$BRANCH/updater.sh"; then
+  log "下载 updater.sh 失败"
+  write_status failed "下载 updater.sh 失败"
+  rm -rf "$TMPD"
+  exit 1
+fi
 
 # 2) 校验：语法不过就直接停，什么都不换
 if ! python3 -m py_compile "$TMPD/panel.py" 2>/dev/null; then
@@ -2935,19 +2947,38 @@ if ! bash -n "$TMPD/agent.sh" 2>/dev/null; then
   rm -rf "$TMPD"
   exit 1
 fi
+if ! bash -n "$TMPD/setup.sh" 2>/dev/null; then
+  log "setup.sh 语法检查失败，不更新"
+  write_status failed "setup.sh 语法检查失败"
+  rm -rf "$TMPD"
+  exit 1
+fi
+if ! bash -n "$TMPD/updater.sh" 2>/dev/null; then
+  log "updater.sh 语法检查失败，不更新"
+  write_status failed "updater.sh 语法检查失败"
+  rm -rf "$TMPD"
+  exit 1
+fi
 PANEL_SHA="$(sha256sum "$TMPD/panel.py" | cut -d' ' -f1)"
 AGENT_SHA="$(sha256sum "$TMPD/agent.sh" | cut -d' ' -f1)"
-log "校验通过：panel $PANEL_SHA，agent $AGENT_SHA"
+SETUP_SHA="$(sha256sum "$TMPD/setup.sh" | cut -d' ' -f1)"
+UPDATER_SHA="$(sha256sum "$TMPD/updater.sh" | cut -d' ' -f1)"
+log "校验通过：panel $PANEL_SHA，agent $AGENT_SHA，setup $SETUP_SHA，updater $UPDATER_SHA"
 
-# 3) 备份 + 替换（面板先换，agent 后换；latest.json 写好，agent 下次上报就能看到新版）
+# 3) 备份 + 替换（面板先换，agent 后换，setup.sh 一起换；updater.sh 自己最后换；latest.json 写好，agent 下次上报就能看到新版）
 TS="$(date +%Y%m%d%H%M%S)"
 cp -f "$DIR/panel.py" "$DIR/panel.py.bak-$TS" 2>/dev/null
+cp -f "$DIR/setup.sh" "$DIR/setup.sh.bak-$TS" 2>/dev/null
 cp -f "$TMPD/panel.py" "$DIR/panel.py"
 cp -f "$TMPD/agent.sh" "$DIR/agent.sh"
-python3 - "$DIR/latest.json" "$AGENT_SHA" "$PANEL_SHA" "$COMMIT" <<'PYEOF' 2>/dev/null
+cp -f "$TMPD/setup.sh" "$DIR/setup.sh"
+cp -f "$DIR/setup.sh" /usr/local/bin/vps 2>/dev/null
+chmod +x /usr/local/bin/vps 2>/dev/null || true
+cp -f "$TMPD/updater.sh" "$DIR/updater.sh.new" 2>/dev/null
+python3 - "$DIR/latest.json" "$AGENT_SHA" "$PANEL_SHA" "$SETUP_SHA" "$UPDATER_SHA" "$COMMIT" <<'PYEOF' 2>/dev/null
 import json, sys, time
-p, agent_sha, panel_sha, commit = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-d = {"agent_sha": agent_sha, "panel_sha": panel_sha, "commit": commit, "updated_ts": int(time.time())}
+p, agent_sha, panel_sha, setup_sha, updater_sha, commit = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+d = {"agent_sha": agent_sha, "panel_sha": panel_sha, "setup_sha": setup_sha, "updater_sha": updater_sha, "commit": commit, "updated_ts": int(time.time())}
 with open(p, "w", encoding="utf-8") as f:
     json.dump(d, f, ensure_ascii=False)
 PYEOF
@@ -2965,6 +2996,10 @@ done
 if [ "$OK" != "1" ]; then
   log "面板重启后不健康（/login 不是 200），回滚到备份并重启"
   cp -f "$DIR/panel.py.bak-$TS" "$DIR/panel.py" 2>/dev/null
+  cp -f "$DIR/setup.sh.bak-$TS" "$DIR/setup.sh" 2>/dev/null
+  cp -f "$DIR/setup.sh.bak-$TS" /usr/local/bin/vps 2>/dev/null
+  cp -f "$DIR/updater.sh.bak-$TS" "$DIR/updater.sh" 2>/dev/null
+  rm -f "$DIR/updater.sh.new" 2>/dev/null
   systemctl restart vps-panel 2>/dev/null
   write_status failed "面板重启后不健康，已回滚到备份"
   exit 1
@@ -2980,8 +3015,13 @@ if [ -d "$AGENT_DIR" ]; then
   systemctl restart vps-agent 2>/dev/null
 fi
 
+# 6) 最后换更新器自己（脚本已读入内存，换文件不影响本次运行）
+cp -f "$DIR/updater.sh" "$DIR/updater.sh.bak-$TS" 2>/dev/null
+mv -f "$DIR/updater.sh.new" "$DIR/updater.sh" 2>/dev/null
+chmod +x "$DIR/updater.sh" 2>/dev/null || true
+
 write_status success ""
-log "自动更新完成：提交 ${COMMIT:-（未知）}，panel $PANEL_SHA，agent $AGENT_SHA"
+log "自动更新完成：提交 ${COMMIT:-（未知）}，panel $PANEL_SHA，agent $AGENT_SHA，setup $SETUP_SHA，updater $UPDATER_SHA"
 exit 0
 VPS_UPDATER_SH_EOF
 chmod +x "$1/updater.sh" 2>/dev/null || true
@@ -3776,7 +3816,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261208）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261209）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
