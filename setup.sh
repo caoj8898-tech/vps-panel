@@ -518,7 +518,8 @@ def history_api(cfg, server_id, range_key):
 
 
 COMPARE_METRICS = {"ping1": "ping1", "ping2": "ping2", "ping3": "ping3",
-                   "cpu": "cpu_pct", "tx_speed": "tx_speed"}  # loss 单独算（三网平均）
+                   "cpu": "cpu_pct", "tx_speed": "tx_speed",
+                   "rx_speed": "rx_speed"}  # loss 单独算（三网平均）
 
 
 def compare_api(cfg, metric, range_key):
@@ -1037,12 +1038,28 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .legend .li { display: inline-flex; align-items: center; gap: 6px; }
   .legend b { color: #2b3440; font-weight: 600; }
   .empty { text-align: center; color: #8a97a5; font-size: 13px; padding: 42px 0; }
-  .ranktable { width: 100%; border-collapse: collapse; font-size: 13px; }
-  .ranktable th { text-align: right; color: #8a97a5; font-weight: 500; padding: 6px 8px; border-bottom: 1px solid #e7edf2; white-space: nowrap; }
-  .ranktable th:first-child { text-align: left; }
-  .ranktable td { text-align: right; color: #2b3440; padding: 8px; border-bottom: 1px dashed #edf1f4; white-space: nowrap; }
+  /* 排名表限宽：宽屏时数值列靠左成组，不贴卡片右边缘；手机宽度下限宽不生效，布局不变 */
+  .ranktable { width: 100%; max-width: 620px; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
+  .ranktable th { text-align: right; color: #8a97a5; font-weight: 500; padding: 6px 3px; border-bottom: 1px solid #e7edf2; white-space: nowrap; overflow: hidden; vertical-align: bottom; }
+  .ranktable th .hwrap { display: inline-block; }
+  .ranktable th:first-child { text-align: left; width: 32%; }
+  .ranktable th:nth-child(2) { width: 24%; }
+  .ranktable th:nth-child(3), .ranktable th:nth-child(4) { width: 22%; }
+  .ranktable td { text-align: right; color: #2b3440; padding: 8px 3px; border-bottom: 1px dashed #edf1f4; white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums; }
   .ranktable td:first-child { text-align: left; font-weight: 600; }
-  .ranktag { font-size: 11px; border-radius: 5px; padding: 1px 6px; margin-left: 6px; font-weight: 600; }
+  .rankname { display: flex; align-items: center; gap: 3px 6px; flex-wrap: wrap; }
+  .rankname .nm { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
+  .rankname .nmt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ranktag { font-size: 11px; border-radius: 5px; padding: 1px 6px; font-weight: 600; white-space: nowrap; }
+  @media (max-width: 520px) {
+    body { padding: 12px; }
+    .chartcard { padding: 12px 12px 8px; }
+    .ranktable th { padding: 6px 2px; white-space: normal; }
+    .ranktable th:first-child { width: 40%; }
+    .ranktable th:nth-child(2) { width: 20.5%; }
+    .ranktable th:nth-child(3), .ranktable th:nth-child(4) { width: 19.75%; }
+    .ranktable td { padding: 8px 2px; }
+  }
   .ranktag.best { color: #1d9e5f; background: #e7f7ee; }
   .ranktag.worst { color: #b3352a; background: #fdeceb; }
   .cmpnote { font-size: 12.5px; color: #8a97a5; margin: 0 2px 12px; }
@@ -1146,6 +1163,13 @@ function fmtSpeed(n) {
   let i = 0; n = Number(n || 0);
   while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
   return (i === 0 ? Math.round(n) : n.toFixed(1)) + " " + u[i];
+}
+function fmtSpeedShort(n) {
+  /* 排名表专用紧凑速率：147KB/s / 1.3MB/s，窄屏不溢出；图和图例仍用 fmtSpeed */
+  const u = ["B/s", "KB/s", "MB/s", "GB/s"];
+  let i = 0; n = Number(n || 0);
+  while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
+  return ((i === 0 || n >= 100) ? Math.round(n) : n.toFixed(1)) + u[i];
 }
 function fmtUptime(s) {
   if (!s) return "-";
@@ -1425,7 +1449,8 @@ var CMP_METRICS = [
   { k: "ping3", label: "移动延迟", fmt: function (v) { return v === null ? "—" : Math.round(v) + " ms"; }, yfmt: function (v) { return Math.round(v) + ""; } },
   { k: "loss", label: "平均丢包", fmt: function (v) { return v === null ? "—" : v.toFixed(1) + "%"; }, yfmt: function (v) { return v.toFixed(0) + "%"; } },
   { k: "cpu", label: "CPU", fmt: function (v) { return v === null ? "—" : v.toFixed(1) + "%"; }, yfmt: function (v) { return v.toFixed(0) + "%"; } },
-  { k: "tx_speed", label: "上行速率", fmt: function (v) { return v === null ? "—" : fmtSpeed(v); }, yfmt: function (v) { return fmtSpeed(v); } }
+  { k: "tx_speed", label: "上行速率", fmt: function (v) { return v === null ? "—" : fmtSpeed(v); }, yfmt: function (v) { return fmtSpeed(v); }, tfmt: function (v) { return v === null ? "—" : fmtSpeedShort(v); } },
+  { k: "rx_speed", label: "下行速率", fmt: function (v) { return v === null ? "—" : fmtSpeed(v); }, yfmt: function (v) { return fmtSpeed(v); }, tfmt: function (v) { return v === null ? "—" : fmtSpeedShort(v); } }
 ];
 function cmpMetricDef() {
   for (var i = 0; i < CMP_METRICS.length; i++) if (CMP_METRICS[i].k === cmpMetric) return CMP_METRICS[i];
@@ -1459,7 +1484,7 @@ function hasData(seriesList) {
 function lineChart(seriesList, opts) {
   /* 手写 SVG 折线图：points = [[ts, avg, max], ...]，avg 为 null 或缺桶处断开 */
   if (!hasData(seriesList)) return '<div class="empty">暂无历史数据，升级后开始积累，过一会儿再看</div>';
-  var W = 720, H = opts.height || 190, L = 46, R = 10, T = 10, B = 24;
+  var W = 720, H = opts.height || 190, L = 72, R = 10, T = 10, B = 24;
   var iw = W - L - R, ih = H - T - B;
   var from = opts.from, to = opts.to, bucket = opts.bucket || 60;
   var yMax = opts.yMaxFixed || 0;
@@ -1482,7 +1507,8 @@ function lineChart(seriesList, opts) {
   }
   for (var t = 0; t <= 4; t++) {
     var ts = from + (to - from) * t / 4;
-    out += '<text x="' + X(ts).toFixed(1) + '" y="' + (H - 6) + '" font-size="11" fill="#8a97a5" text-anchor="middle">' + fmtBJ(ts, opts.range) + '</text>';
+    var anch = t === 0 ? "start" : (t === 4 ? "end" : "middle");
+    out += '<text x="' + X(ts).toFixed(1) + '" y="' + (H - 6) + '" font-size="11" fill="#8a97a5" text-anchor="' + anch + '">' + fmtBJ(ts, opts.range) + '</text>';
   }
   if (opts.bars && opts.bars.points.length) {
     var bMax = 10;
@@ -1612,10 +1638,10 @@ function renderCompare(d) {
       if (i === 0) tag = '<span class="ranktag best">晚高峰最稳</span>';
       else if (i === d.ranking.length - 1) tag = '<span class="ranktag worst">晚高峰最差</span>';
     }
-    return '<tr><td><span class="cdot" style="background:' + s.color + '"></span> ' + esc(s.name) + tag + '</td>' +
-      '<td>' + def.fmt(s.evening_avg) + '</td><td>' + def.fmt(s.day_avg) + '</td><td>' + def.fmt(s.peak) + '</td></tr>';
+    return '<tr><td><div class="rankname"><span class="nm"><span class="cdot" style="background:' + s.color + '"></span><span class="nmt">' + esc(s.name) + '</span></span>' + tag + '</div></td>' +
+      '<td>' + (def.tfmt || def.fmt)(s.evening_avg) + '</td><td>' + (def.tfmt || def.fmt)(s.day_avg) + '</td><td>' + (def.tfmt || def.fmt)(s.peak) + '</td></tr>';
   }).join("");
-  var note = (cmpMetric === "cpu" || cmpMetric === "tx_speed")
+  var note = (cmpMetric === "cpu" || cmpMetric === "tx_speed" || cmpMetric === "rx_speed")
     ? '<div class="cmpnote">这个指标比的是谁当时忙，不是性能。</div>' : "";
   document.getElementById("viewCompare").innerHTML =
     '<div class="topbar"><button class="backbtn" onclick="showView(\'home\')">‹ 返回</button>' +
@@ -1625,7 +1651,7 @@ function renderCompare(d) {
     '<div class="chartcard"><div class="charthead"><span class="t">' + def.label + '</span>' +
     '<span class="note">晚高峰为北京时间 20:00–23:00</span></div>' + legend + chart + '</div>' +
     '<div class="chartcard"><div class="charthead"><span class="t">排名（按晚高峰平均，越小越好）</span></div>' +
-    '<table class="ranktable"><tr><th>服务器</th><th>晚高峰平均</th><th>全天平均</th><th>峰值</th></tr>' + rows + '</table></div>';
+    '<table class="ranktable"><tr><th>服务器</th><th><span class="hwrap">晚高峰</span><span class="hwrap">平均</span></th><th><span class="hwrap">全天</span><span class="hwrap">平均</span></th><th>峰值</th></tr>' + rows + '</table></div>';
 }
 document.getElementById("cmpBtn").addEventListener("click", openCompare);
 var clickGuard = { x: 0, y: 0 };
@@ -4389,7 +4415,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261214）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261214.2）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
