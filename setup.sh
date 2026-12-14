@@ -1016,7 +1016,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .view { display: none; }
   .view.on { display: block; }
   /* 电脑版详情/对比页居中限宽，版块不再贴满全屏；首页不限宽，手机宽度下不生效 */
-  #viewDetail, #viewCompare { max-width: 980px; margin: 0 auto; }
+  #viewDetail, #viewCompare { max-width: 590px; margin: 0 auto; }
   .topbar { display: flex; align-items: center; gap: 10px; margin: 2px 2px 12px; flex-wrap: wrap; }
   .backbtn { font-size: 20px; color: #2563eb; background: none; border: 0; cursor: pointer; padding: 8px 6px 8px 2px; white-space: nowrap; }
   .viewtitle { font-size: 17px; font-weight: 700; color: #1f2937; display: flex; align-items: center; gap: 7px; }
@@ -1043,8 +1043,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .legend.cmp { display: grid; grid-template-columns: max-content max-content; column-gap: 10px; row-gap: 4px; justify-content: start; align-items: center; }
   .legend.cmp .li { white-space: nowrap; }
   .legend.cmp b { white-space: nowrap; font-variant-numeric: tabular-nums; }
-  /* 电脑版：指标菜单与时间范围拉开距离；手机端（<=520px）布局不变 */
-  @media (min-width: 521px) { .topbar .seg.rangeseg { margin-left: 34px; } }
+  /* 电脑版：菜单与时间范围拉开距离（同对比页）；详情页时间范围整组不拆，
+     服务器多放不下时整组换到下一行，上面留给服务器按钮；手机端（<=520px）布局不变 */
+  @media (min-width: 521px) {
+    .topbar .seg.rangeseg { margin-left: 34px; }
+    #viewDetail .seg.rangeseg { flex: none; flex-wrap: nowrap; }
+    #viewDetail .switcher button { white-space: nowrap; }
+  }
   .empty { text-align: center; color: #8a97a5; font-size: 13px; padding: 42px 0; }
   /* 排名表限宽：宽屏时数值列靠左成组，不贴卡片右边缘；手机宽度下限宽不生效，布局不变 */
   .ranktable { width: 100%; max-width: 860px; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
@@ -1607,7 +1612,7 @@ function renderDetail(d) {
   document.getElementById("viewDetail").innerHTML =
     '<div class="topbar"><button class="backbtn" onclick="showView(\'home\')">‹ 返回</button>' +
     '<span class="viewtitle"><span class="cdot" style="background:' + d.color + '"></span>' + esc(d.name) + '</span>' +
-    switcher + segHTML(RANGES, detailRange, "setDetailRange") + '</div>' +
+    switcher + segHTML(RANGES, detailRange, "setDetailRange", "rangeseg") + '</div>' +
     '<div class="minitags">' +
     '<span>在线率 <b>' + pct(st.online_pct) + '</b></span>' +
     '<span>平均 CPU <b>' + pct(st.cpu_avg) + '</b></span>' +
@@ -4567,7 +4572,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261214.7）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261214.8）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
