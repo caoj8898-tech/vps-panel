@@ -156,6 +156,54 @@ os_name() {
   printf '%s' "$pretty"
 }
 
+arch_name() {
+  # CPU 架构：uname -m 归一化（aarch64 显示 arm64），识别不了原样小写，失败留空
+  local m
+  m=$(uname -m 2>/dev/null | tr 'A-Z' 'a-z' | tr -d '[:space:]')
+  case "$m" in
+    aarch64) printf 'arm64';;
+    x86_64|amd64) printf 'x86_64';;
+    armv7l|armv7) printf 'armv7';;
+    armv6l|armv6) printf 'armv6';;
+    i386|i486|i586|i686) printf 'x86';;
+    *) printf '%s' "$m" | tr -cd 'a-z0-9_.-' | cut -c1-32;;
+  esac
+}
+
+virt_name() {
+  # 虚拟化类型：systemd-detect-virt 为主；识别不了留空（面板不显示），绝不瞎猜
+  local v dmi
+  v=""
+  if command -v systemd-detect-virt >/dev/null 2>&1; then
+    v=$(systemd-detect-virt 2>/dev/null | tr 'A-Z' 'a-z' | tr -d '[:space:]')
+  fi
+  case "$v" in
+    none) printf '独立服务器'; return;;
+    kvm|qemu|openvz|lxc|lxc-libvirt|docker|podman|vmware|microsoft|hyperv|xen|bochs|uml|parallels|bhyve|zvm|acrn|powervm|oracle|qnx|kubevirt|systemd-nspawn|container-other|vm-other)
+      printf '%s' "$v"; return;;
+  esac
+  # 兜底：容器标记
+  if test -f /.dockerenv; then printf 'docker'; return; fi
+  if test -f /run/.containerenv; then printf 'podman'; return; fi
+  case "${container:-}" in
+    lxc|docker|podman|systemd-nspawn) printf '%s' "$container"; return;;
+  esac
+  if test -d /proc/vz && ! test -d /proc/bc; then printf 'openvz'; return; fi
+  # 兜底：DMI 厂商证据，有确凿证据才报
+  dmi=$(cat /sys/devices/virtual/dmi/id/sys_vendor /sys/devices/virtual/dmi/id/product_name 2>/dev/null | tr 'A-Z' 'a-z')
+  case "$dmi" in
+    *qemu*)
+      if grep -qm1 hypervisor /proc/cpuinfo 2>/dev/null; then printf 'kvm'; return; fi
+      printf 'qemu'; return;;
+    *vmware*) printf 'vmware'; return;;
+    *virtualbox*) printf 'virtualbox'; return;;
+    *xen*) printf 'xen'; return;;
+    *"microsoft corporation"*)
+      case "$dmi" in *"virtual machine"*) printf 'hyperv'; return;; esac;;
+  esac
+  printf ''
+}
+
 cpu_pct() {
   local a b ida idb ta tb
   a=$(head -1 /proc/stat)
@@ -496,8 +544,8 @@ collect_and_send() {
   twant=$(throttle_state_get want)
   if [ "$tstate" = "none" ] && { [ "$twant" = "limit" ] || [ "$twant" = "cutoff" ]; } && test -f "$THROTTLE_HOLD"; then tstate="held"; fi
   local json
-  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","os":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s"}' \
-    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$osname" "$vrx" "$vtx" "$tstate" "$AGENT_SHA")
+  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","os":"%s","arch":"%s","virt":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s"}' \
+    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$osname" "$(json_escape "$ARCH_NAME")" "$(json_escape "$VIRT_NAME")" "$vrx" "$vtx" "$tstate" "$AGENT_SHA")
 
   local resp rc
   local hdrf
@@ -560,6 +608,9 @@ if ! curl -fsSL -m 30 -K "$hdrf" -o "$tmp" "$url" 2>/dev/null; then
   echo "自动更新：已换成新版 agent，重启服务…" >&2
   systemctl restart vps-agent 2>/dev/null || exec bash "$SELF_PATH"
 }
+
+ARCH_NAME=$(arch_name)
+VIRT_NAME=$(virt_name)
 
 if [ "${1:-}" = "version" ]; then
   echo "agent SHA-256：${AGENT_SHA:-（算不出来）}"

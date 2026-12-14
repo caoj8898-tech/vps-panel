@@ -89,6 +89,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -513,6 +514,7 @@ def history_api(cfg, server_id, range_key):
         "samples": cnt,
     }
     return {"id": server_id, "name": srv.get("name", server_id), "color": color,
+            "os": srv.get("os", ""), "arch": srv.get("arch", ""), "virt": srv.get("virt", ""),
             "range": range_key, "bucket": bucket, "from": from_ts, "to": now,
             "series": series, "stats": stats}
 
@@ -747,6 +749,15 @@ def next_reset(dt, reset_day):
     return ps.replace(year=year, month=month, day=day)
 
 
+def clean_sysinfo(v):
+    """架构/虚拟化字符串清洗：只放行短小的白名单字符集，防伪造上报注入页面。"""
+    s = str(v or "").strip()[:32]
+    if s == "独立服务器":
+        return s
+    s = s.lower()
+    return s if re.fullmatch(r"[a-z0-9][a-z0-9_.\-]{0,23}", s) else ""
+
+
 # ---------- 上报处理 ----------
 def handle_report(srv, payload, cfg=None):
     now = int(time.time())
@@ -797,6 +808,17 @@ def handle_report(srv, payload, cfg=None):
     os_name = str(payload.get("os") or "").strip()
     if os_name and cfg is not None and os_name != (srv.get("os") or ""):
         srv["os"] = os_name
+        try:
+            save_config(cfg)
+        except Exception:
+            pass
+    sysinfo_changed = False
+    for key in ("arch", "virt"):
+        val = clean_sysinfo(payload.get(key))
+        if val and cfg is not None and val != (srv.get(key) or ""):
+            srv[key] = val
+            sysinfo_changed = True
+    if sysinfo_changed:
         try:
             save_config(cfg)
         except Exception:
@@ -884,6 +906,8 @@ def server_view(srv, now, idx=0):
         "last_ts": last_ts,
         "cpu_model": p.get("cpu_model", ""),
         "os": p.get("os", "") or srv.get("os", ""),
+        "arch": clean_sysinfo(p.get("arch")) or srv.get("arch", ""),
+        "virt": clean_sysinfo(p.get("virt")) or srv.get("virt", ""),
         "cores": p.get("cores", 0),
         "cpu_pct": p.get("cpu_pct", 0),
         "mem_used": p.get("mem_used", 0),
@@ -977,7 +1001,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .lpill.mid { background: #fdf3e3; color: #9a6a14; }
   .lpill.bad { background: #fdeceb; color: #b3352a; }
   .lpill.none { background: #eef1f4; color: #8a97a5; }
-  .osline { font-size: 12px; color: #54687c; margin-top: 3px; }
+  .osline { font-size: 12px; color: #54687c; margin-top: 3px; display: flex; align-items: center; flex-wrap: wrap; }
+  .archvirt { margin-left: 26px; color: #8a97a5; white-space: nowrap; }
+  .detsub { font-size: 12.5px; color: #54687c; margin: -4px 2px 12px; display: flex; align-items: center; flex-wrap: wrap; }
   .sla { display: flex; align-items: center; gap: 8px; margin-top: 11px; }
   .sla .lab { font-size: 12px; color: #54687c; white-space: nowrap; }
   .blocks { display: flex; gap: 2px; flex: 1; }
@@ -1084,6 +1110,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .name { color: #fff; }
     .uptime { color: #8e8e93; background: #2c2c2e; }
     .osline { color: #aeaeb2; }
+    .archvirt { color: #8e8e93; }
+    .detsub { color: #aeaeb2; }
     .row .lab { color: #aeaeb2; }
     .row .lab b { color: #fff; }
     .bar { background: #3a3a3c; }
@@ -1247,10 +1275,12 @@ function render(servers) {
     else if (s.expire_days <= 7) expTag = '<span class="tag warn">剩 ' + s.expire_days + ' 天到期</span>';
     else expTag = '<span class="tag">剩 ' + s.expire_days + ' 天到期</span>';
     const flagHtml = s.flag ? s.flag : (s.country && /^[a-z]{2}$/.test(s.country) ? "<img class=flagimg src=https://flagcdn.com/w80/" + s.country + ".png alt=" + s.country.toUpperCase() + ">" : "🖥️");
+    const av = [s.arch, s.virt].filter(Boolean).join(" · ");
+    const avHtml = av ? '<span class="archvirt"' + (s.os ? "" : ' style="margin-left:0"') + '>' + esc(av) + '</span>' : "";
     return '<div class="card" data-id="' + s.id + '">' +
       '<div class="head"><span class="flag">' + flagHtml + '</span><span class="dot' + (s.online ? "" : " off") + '"></span>' +
       '<span class="name">' + esc(s.name) + '</span><span class="uptime">⏱ ' + fmtUptime(s.uptime_sec) + '</span><span class="grip">⋮⋮</span></div>' +
-      (s.os ? '<div class="osline"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><rect x=\"5\" y=\"4\" width=\"14\" height=\"11\" rx=\"1.5\" fill=\"#333e4d\"/><rect x=\"6.8\" y=\"5.8\" width=\"10.4\" height=\"7.4\" fill=\"#a8c8e8\"/><rect x=\"3\" y=\"16.5\" width=\"18\" height=\"2.6\" rx=\"1.3\" fill=\"#7a8794\"/><rect x=\"10.4\" y=\"17.1\" width=\"3.2\" height=\"1.4\" rx=\"0.7\" fill=\"#5b6672\"/></svg>' + esc(s.os) + '</div>' : "") +
+      ((s.os || av) ? '<div class="osline"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><rect x=\"5\" y=\"4\" width=\"14\" height=\"11\" rx=\"1.5\" fill=\"#333e4d\"/><rect x=\"6.8\" y=\"5.8\" width=\"10.4\" height=\"7.4\" fill=\"#a8c8e8\"/><rect x=\"3\" y=\"16.5\" width=\"18\" height=\"2.6\" rx=\"1.3\" fill=\"#7a8794\"/><rect x=\"10.4\" y=\"17.1\" width=\"3.2\" height=\"1.4\" rx=\"0.7\" fill=\"#5b6672\"/></svg>' + esc(s.os) + avHtml + '</div>' : "") +
       ((tags || expTag) ? '<div class="tags">' + tags + expTag + '</div>' : "") +
       '<div class="row"><div class="lab"><span><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><g fill=\"#cea83c\"><rect x=\"5.9\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"5.9\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"0\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/></g><rect x=\"3.8\" y=\"3.8\" width=\"16.4\" height=\"16.4\" rx=\"2\" fill=\"#333e4d\"/><rect x=\"5.4\" y=\"5.4\" width=\"13.2\" height=\"1.8\" fill=\"#606f84\"/><rect x=\"7.8\" y=\"7.8\" width=\"8.4\" height=\"8.4\" fill=\"#70829a\"/><rect x=\"10\" y=\"10\" width=\"4\" height=\"4\" fill=\"#26313f\"/></svg>CPU (' + s.cores + 'C) ' + (esc(s.cpu_model || "")) + '</span><b>' + Number(s.cpu_pct).toFixed(1) + '%</b></div>' +
       '<div class="bar"><i class="' + barClass(s.cpu_pct) + '" style="width:' + Math.min(100, s.cpu_pct) + '%"></i></div></div>' +
@@ -1609,10 +1639,13 @@ function renderDetail(d) {
     yFmt: function (v) { return Math.round(v) + ""; },
     bars: { points: d.series.loss }
   }));
+  var av = [d.arch, d.virt].filter(Boolean).join(" · ");
+  var detsub = (d.os || av) ? '<div class="detsub">' + esc(d.os || "") +
+    (av ? '<span class="archvirt"' + (d.os ? "" : ' style="margin-left:0"') + '>' + esc(av) + '</span>' : "") + '</div>' : "";
   document.getElementById("viewDetail").innerHTML =
     '<div class="topbar"><button class="backbtn" onclick="showView(\'home\')">‹ 返回</button>' +
     '<span class="viewtitle"><span class="cdot" style="background:' + d.color + '"></span>' + esc(d.name) + '</span>' +
-    switcher + segHTML(RANGES, detailRange, "setDetailRange", "rangeseg") + '</div>' +
+    switcher + segHTML(RANGES, detailRange, "setDetailRange", "rangeseg") + '</div>' + detsub +
     '<div class="minitags">' +
     '<span>在线率 <b>' + pct(st.online_pct) + '</b></span>' +
     '<span>平均 CPU <b>' + pct(st.cpu_avg) + '</b></span>' +
@@ -3159,6 +3192,54 @@ os_name() {
   printf '%s' "$pretty"
 }
 
+arch_name() {
+  # CPU 架构：uname -m 归一化（aarch64 显示 arm64），识别不了原样小写，失败留空
+  local m
+  m=$(uname -m 2>/dev/null | tr 'A-Z' 'a-z' | tr -d '[:space:]')
+  case "$m" in
+    aarch64) printf 'arm64';;
+    x86_64|amd64) printf 'x86_64';;
+    armv7l|armv7) printf 'armv7';;
+    armv6l|armv6) printf 'armv6';;
+    i386|i486|i586|i686) printf 'x86';;
+    *) printf '%s' "$m" | tr -cd 'a-z0-9_.-' | cut -c1-32;;
+  esac
+}
+
+virt_name() {
+  # 虚拟化类型：systemd-detect-virt 为主；识别不了留空（面板不显示），绝不瞎猜
+  local v dmi
+  v=""
+  if command -v systemd-detect-virt >/dev/null 2>&1; then
+    v=$(systemd-detect-virt 2>/dev/null | tr 'A-Z' 'a-z' | tr -d '[:space:]')
+  fi
+  case "$v" in
+    none) printf '独立服务器'; return;;
+    kvm|qemu|openvz|lxc|lxc-libvirt|docker|podman|vmware|microsoft|hyperv|xen|bochs|uml|parallels|bhyve|zvm|acrn|powervm|oracle|qnx|kubevirt|systemd-nspawn|container-other|vm-other)
+      printf '%s' "$v"; return;;
+  esac
+  # 兜底：容器标记
+  if test -f /.dockerenv; then printf 'docker'; return; fi
+  if test -f /run/.containerenv; then printf 'podman'; return; fi
+  case "${container:-}" in
+    lxc|docker|podman|systemd-nspawn) printf '%s' "$container"; return;;
+  esac
+  if test -d /proc/vz && ! test -d /proc/bc; then printf 'openvz'; return; fi
+  # 兜底：DMI 厂商证据，有确凿证据才报
+  dmi=$(cat /sys/devices/virtual/dmi/id/sys_vendor /sys/devices/virtual/dmi/id/product_name 2>/dev/null | tr 'A-Z' 'a-z')
+  case "$dmi" in
+    *qemu*)
+      if grep -qm1 hypervisor /proc/cpuinfo 2>/dev/null; then printf 'kvm'; return; fi
+      printf 'qemu'; return;;
+    *vmware*) printf 'vmware'; return;;
+    *virtualbox*) printf 'virtualbox'; return;;
+    *xen*) printf 'xen'; return;;
+    *"microsoft corporation"*)
+      case "$dmi" in *"virtual machine"*) printf 'hyperv'; return;; esac;;
+  esac
+  printf ''
+}
+
 cpu_pct() {
   local a b ida idb ta tb
   a=$(head -1 /proc/stat)
@@ -3499,8 +3580,8 @@ collect_and_send() {
   twant=$(throttle_state_get want)
   if [ "$tstate" = "none" ] && { [ "$twant" = "limit" ] || [ "$twant" = "cutoff" ]; } && test -f "$THROTTLE_HOLD"; then tstate="held"; fi
   local json
-  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","os":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s"}' \
-    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$osname" "$vrx" "$vtx" "$tstate" "$AGENT_SHA")
+  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","os":"%s","arch":"%s","virt":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s"}' \
+    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$osname" "$(json_escape "$ARCH_NAME")" "$(json_escape "$VIRT_NAME")" "$vrx" "$vtx" "$tstate" "$AGENT_SHA")
 
   local resp rc
   local hdrf
@@ -3563,6 +3644,9 @@ if ! curl -fsSL -m 30 -K "$hdrf" -o "$tmp" "$url" 2>/dev/null; then
   echo "自动更新：已换成新版 agent，重启服务…" >&2
   systemctl restart vps-agent 2>/dev/null || exec bash "$SELF_PATH"
 }
+
+ARCH_NAME=$(arch_name)
+VIRT_NAME=$(virt_name)
 
 if [ "${1:-}" = "version" ]; then
   echo "agent SHA-256：${AGENT_SHA:-（算不出来）}"
@@ -4572,7 +4656,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261214.10）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261214.11）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"

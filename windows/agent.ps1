@@ -73,6 +73,14 @@ while ($true) {
             $osName = ($cv.ProductName + " " + $cv.DisplayVersion).Trim()
         } catch { $osName = "" }
 
+        $archName = ""
+        switch ($env:PROCESSOR_ARCHITECTURE) {
+            "AMD64" { $archName = "x86_64" }
+            "ARM64" { $archName = "arm64" }
+            "x86"   { $archName = "x86" }
+            default { if ($env:PROCESSOR_ARCHITECTURE) { $archName = $env:PROCESSOR_ARCHITECTURE.ToLower() } }
+        }
+
         $body = @{
             cpu_model  = $cpuName.Trim()
             cores      = $cores
@@ -88,6 +96,7 @@ while ($true) {
             uptime_sec = $uptimeSec
             pings      = $pingArr
             os         = $osName
+            arch       = $archName
         } | ConvertTo-Json -Depth 5 -Compress
 
         $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
