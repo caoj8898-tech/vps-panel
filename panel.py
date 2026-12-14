@@ -938,7 +938,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .view { display: none; }
   .view.on { display: block; }
   .topbar { display: flex; align-items: center; gap: 10px; margin: 2px 2px 12px; flex-wrap: wrap; }
-  .backbtn { font-size: 14px; color: #2563eb; background: none; border: 0; cursor: pointer; padding: 4px 2px; white-space: nowrap; }
+  .backbtn { font-size: 20px; color: #2563eb; background: none; border: 0; cursor: pointer; padding: 8px 6px 8px 2px; white-space: nowrap; }
   .viewtitle { font-size: 17px; font-weight: 700; color: #1f2937; display: flex; align-items: center; gap: 7px; }
   .seg { display: inline-flex; background: #e7edf2; border-radius: 9px; padding: 2px; gap: 2px; flex-wrap: wrap; }
   .seg button { border: 0; background: transparent; color: #54687c; font-size: 13px; padding: 5px 12px; border-radius: 7px; cursor: pointer; white-space: nowrap; }
@@ -959,6 +959,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px; color: #54687c; margin: 2px 0 6px; }
   .legend .li { display: inline-flex; align-items: center; gap: 6px; }
   .legend b { color: #2b3440; font-weight: 600; }
+  /* 对比页图例：名字列定宽，「平均」左对齐成列（详情页图例不变） */
+  .legend.cmp { display: grid; grid-template-columns: max-content max-content; column-gap: 10px; row-gap: 4px; justify-content: start; align-items: center; }
+  .legend.cmp .li { white-space: nowrap; }
+  .legend.cmp b { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  /* 电脑版：指标菜单与时间范围拉开距离；手机端（<=520px）布局不变 */
+  @media (min-width: 521px) { .topbar .seg.rangeseg { margin-left: 34px; } }
   .empty { text-align: center; color: #8a97a5; font-size: 13px; padding: 42px 0; }
   /* 排名表限宽：宽屏时数值列靠左成组，不贴卡片右边缘；手机宽度下限宽不生效，布局不变 */
   .ranktable { width: 100%; max-width: 860px; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
@@ -1393,8 +1399,8 @@ function fmtBJ(ts, range) {
   if (range === "24h") return hh + ":" + mm;
   return (d.getUTCMonth() + 1) + "-" + d.getUTCDate() + " " + hh + ":" + mm;
 }
-function segHTML(items, cur, fn) {
-  return '<span class="seg">' + items.map(function (it) {
+function segHTML(items, cur, fn, cls) {
+  return '<span class="seg' + (cls ? ' ' + cls : '') + '">' + items.map(function (it) {
     return '<button type="button" class="' + (it.k === cur ? "on" : "") + '" onclick="' + fn + '(\'' + it.k + '\')">' + it.label + '</button>';
   }).join("") + '</span>';
 }
@@ -1470,6 +1476,13 @@ function legendHTML(items) {
   return '<div class="legend">' + items.map(function (it) {
     return '<span class="li"><span class="cdot" style="background:' + it.color + '"></span>' + esc(it.name) +
       (it.extra ? ' <b>' + it.extra + '</b>' : '') + '</span>';
+  }).join("") + '</div>';
+}
+function cmpLegendHTML(items) {
+  /* 对比页专用：名字与「平均」分两列，平均值左对齐成列 */
+  return '<div class="legend cmp">' + items.map(function (it) {
+    return '<span class="li"><span class="cdot" style="background:' + it.color + '"></span>' + esc(it.name) + '</span>' +
+      '<b>' + (it.extra || "") + '</b>';
   }).join("") + '</div>';
 }
 function openDetail(id) {
@@ -1548,7 +1561,7 @@ function renderCompare(d) {
   var chart = lineChart(d.servers.map(function (s) {
     return { name: s.name, color: s.color, points: s.series };
   }), { from: d.from, to: d.to, bucket: d.bucket, range: d.range, height: 220, yFmt: def.yfmt });
-  var legend = legendHTML(d.servers.map(function (s) {
+  var legend = cmpLegendHTML(d.servers.map(function (s) {
     return { name: s.name, color: s.color, extra: "平均 " + def.fmt(s.day_avg) };
   }));
   var byId = {};
@@ -1569,13 +1582,27 @@ function renderCompare(d) {
     '<div class="topbar"><button class="backbtn" onclick="showView(\'home\')">‹ 返回</button>' +
     '<span class="viewtitle">全部对比</span>' +
     segHTML(CMP_METRICS, cmpMetric, "setCmpMetric") +
-    segHTML(RANGES, cmpRange, "setCmpRange") + '</div>' + note +
+    segHTML(RANGES, cmpRange, "setCmpRange", "rangeseg") + '</div>' + note +
     '<div class="chartcard"><div class="charthead"><span class="t">' + def.label + '</span>' +
     '<span class="note">晚高峰为北京时间 20:00–23:00</span></div>' + legend + chart + '</div>' +
     '<div class="chartcard"><div class="charthead"><span class="t">排名（按晚高峰平均，越小越好）</span></div>' +
     '<table class="ranktable"><tr><th>服务器</th><th><span class="hwrap">晚高峰</span><span class="hwrap">平均</span></th><th><span class="hwrap">全天</span><span class="hwrap">平均</span></th><th>峰值</th></tr>' + rows + '</table></div>';
 }
 document.getElementById("cmpBtn").addEventListener("click", openCompare);
+/* 手机左边缘右滑返回：仅详情/对比页；不拦截滚动与点击，首页不生效 */
+var edgeSwipe = null;
+document.addEventListener("touchstart", function (e) {
+  if (curView !== "detail" && curView !== "compare") { edgeSwipe = null; return; }
+  var t = e.touches[0];
+  edgeSwipe = (t && t.clientX <= 24) ? { x: t.clientX, y: t.clientY } : null;
+}, { passive: true });
+document.addEventListener("touchend", function (e) {
+  if (!edgeSwipe) return;
+  var t = e.changedTouches[0], dx = t.clientX - edgeSwipe.x, dy = t.clientY - edgeSwipe.y;
+  edgeSwipe = null;
+  if (dx > 70 && Math.abs(dx) > Math.abs(dy) * 1.5) showView("home");
+}, { passive: true });
+document.addEventListener("touchcancel", function () { edgeSwipe = null; }, { passive: true });
 var clickGuard = { x: 0, y: 0 };
 gridEl.addEventListener("pointerdown", function (e) { clickGuard = { x: e.clientX, y: e.clientY }; });
 gridEl.addEventListener("click", function (e) {
