@@ -937,6 +937,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .cmpbtn { float: right; font-size: 13px; color: #fff; background: #2563eb; border: 1px solid #2563eb; border-radius: 999px; padding: 4px 14px; cursor: pointer; margin-right: 8px; }
   .view { display: none; }
   .view.on { display: block; }
+  /* 电脑版详情/对比页居中限宽，版块不再贴满全屏；首页不限宽，手机宽度下不生效 */
+  #viewDetail, #viewCompare { max-width: 1150px; margin: 0 auto; }
   .topbar { display: flex; align-items: center; gap: 10px; margin: 2px 2px 12px; flex-wrap: wrap; }
   .backbtn { font-size: 20px; color: #2563eb; background: none; border: 0; cursor: pointer; padding: 8px 6px 8px 2px; white-space: nowrap; }
   .viewtitle { font-size: 17px; font-weight: 700; color: #1f2937; display: flex; align-items: center; gap: 7px; }
