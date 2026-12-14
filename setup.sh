@@ -1039,7 +1039,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .legend b { color: #2b3440; font-weight: 600; }
   .empty { text-align: center; color: #8a97a5; font-size: 13px; padding: 42px 0; }
   /* 排名表限宽：宽屏时数值列靠左成组，不贴卡片右边缘；手机宽度下限宽不生效，布局不变 */
-  .ranktable { width: 100%; max-width: 620px; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
+  .ranktable { width: 100%; max-width: 860px; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
   .ranktable th { text-align: right; color: #8a97a5; font-weight: 500; padding: 6px 3px; border-bottom: 1px solid #e7edf2; white-space: nowrap; overflow: hidden; vertical-align: bottom; }
   .ranktable th .hwrap { display: inline-block; }
   .ranktable th:first-child { text-align: left; width: 32%; }
@@ -4415,7 +4415,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261214.2）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261214.3）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
