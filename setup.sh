@@ -1574,8 +1574,8 @@ function loadDetail() {
   var box = document.getElementById("viewDetail");
   fetch("/api/history?id=" + encodeURIComponent(detailId) + "&range=" + detailRange)
     .then(function (r) { return r.json(); })
-    .then(function (d) { if (curView === "detail" && d && d.series) renderDetail(d); })
-    .catch(function () { box.innerHTML = '<div class="topbar"><button class="backbtn" onclick="showView(\'home\')">‹ 返回</button></div><div class="empty">加载失败，检查网络后重试</div>'; });
+    .then(function (d) { if (!swipeBusy && curView === "detail" && d && d.series) renderDetail(d); })
+    .catch(function () { if (!swipeBusy) box.innerHTML = '<div class="topbar"><button class="backbtn" onclick="showView(\'home\')">‹ 返回</button></div><div class="empty">加载失败，检查网络后重试</div>'; });
 }
 function renderDetail(d) {
   var st = d.stats || {};
@@ -1631,8 +1631,8 @@ function loadCompare() {
   var box = document.getElementById("viewCompare");
   fetch("/api/compare?metric=" + cmpMetric + "&range=" + cmpRange)
     .then(function (r) { return r.json(); })
-    .then(function (d) { if (curView === "compare" && d && d.servers) renderCompare(d); })
-    .catch(function () { box.innerHTML = '<div class="topbar"><button class="backbtn" onclick="showView(\'home\')">‹ 返回</button></div><div class="empty">加载失败，检查网络后重试</div>'; });
+    .then(function (d) { if (!swipeBusy && curView === "compare" && d && d.servers) renderCompare(d); })
+    .catch(function () { if (!swipeBusy) box.innerHTML = '<div class="topbar"><button class="backbtn" onclick="showView(\'home\')">‹ 返回</button></div><div class="empty">加载失败，检查网络后重试</div>'; });
 }
 function renderCompare(d) {
   var def = cmpMetricDef();
@@ -1667,20 +1667,142 @@ function renderCompare(d) {
     '<table class="ranktable"><tr><th>服务器</th><th><span class="hwrap">晚高峰</span><span class="hwrap">平均</span></th><th><span class="hwrap">全天</span><span class="hwrap">平均</span></th><th>峰值</th></tr>' + rows + '</table></div>';
 }
 document.getElementById("cmpBtn").addEventListener("click", openCompare);
-/* 手机左边缘右滑返回：仅详情/对比页；不拦截滚动与点击，首页不生效 */
+/* 手机左边缘右滑返回（跟手动画）：仅详情/对比页；横向锁定后才接管，
+   上下滚动与点击不受影响，首页不生效。页面跟手右移，首页在底下视差露出；
+   松手超过四成宽或快速轻扫则顺势返回，未过则弹回。 */
+var swipeBusy = false;   /* 手势进行/动画中：60 秒自动刷新不重渲染 */
 var edgeSwipe = null;
-document.addEventListener("touchstart", function (e) {
-  if (curView !== "detail" && curView !== "compare") { edgeSwipe = null; return; }
-  var t = e.touches[0];
-  edgeSwipe = (t && t.clientX <= 24) ? { x: t.clientX, y: t.clientY } : null;
-}, { passive: true });
-document.addEventListener("touchend", function (e) {
-  if (!edgeSwipe) return;
-  var t = e.changedTouches[0], dx = t.clientX - edgeSwipe.x, dy = t.clientY - edgeSwipe.y;
+var swipeSuppressClickUntil = 0;
+document.addEventListener("click", function (e) {
+  if (Date.now() < swipeSuppressClickUntil) { e.preventDefault(); e.stopPropagation(); }
+}, true);
+function swipeCleanup(g, goHome) {
+  if (!g || g.cleaned) return;
+  g.cleaned = true;
+  try {
+    if (g.dim && g.dim.parentNode) g.dim.parentNode.removeChild(g.dim);
+    [g.curEl, g.homeEl].forEach(function (el) {
+      if (!el) return;
+      el.style.position = ""; el.style.top = ""; el.style.left = ""; el.style.right = "";
+      el.style.bottom = ""; el.style.padding = ""; el.style.overflow = "";
+      el.style.background = ""; el.style.transform = ""; el.style.transition = "";
+      el.style.boxShadow = ""; el.style.zIndex = ""; el.style.willChange = "";
+    });
+    document.body.style.minHeight = "";
+    if (goHome) {
+      g.curEl.classList.remove("on");
+      g.homeEl.classList.add("on");
+    } else {
+      g.homeEl.classList.remove("on");
+      g.curEl.classList.add("on");
+      window.scrollTo(0, g.scrollY || 0);
+    }
+  } catch (err) {}
   edgeSwipe = null;
-  if (dx > 70 && Math.abs(dx) > Math.abs(dy) * 1.5) showView("home");
+  swipeBusy = false;
+  if (goHome) showView("home");
+}
+function swipeSetX(g, dx) {
+  var p = Math.max(0, Math.min(1, dx / g.W));
+  g.curEl.style.transform = "translate3d(" + dx + "px," + (-g.scrollY) + "px,0)";
+  g.homeEl.style.transform = "translateX(" + (-30 + 30 * p) + "%)";
+  g.dim.style.opacity = (0.25 * (1 - p)).toFixed(3);
+}
+function swipeSetup(g) {
+  var homeEl = document.getElementById("viewHome");
+  var curEl = document.getElementById(g.view === "detail" ? "viewDetail" : "viewCompare");
+  var cs = getComputedStyle(document.body);
+  g.homeEl = homeEl; g.curEl = curEl;
+  g.scrollY = window.scrollY || 0;
+  g.W = window.innerWidth || document.documentElement.clientWidth;
+  /* 两页改 fixed 后文档高度会塌陷、滚动位置被钳到 0，先撑住高度 */
+  document.body.style.minHeight = document.documentElement.scrollHeight + "px";
+  homeEl.classList.add("on");
+  [homeEl, curEl].forEach(function (el) {
+    el.style.position = "fixed"; el.style.top = "0"; el.style.left = "0";
+    el.style.right = "0"; el.style.bottom = "0";
+    el.style.padding = cs.paddingTop + " " + cs.paddingRight + " " + cs.paddingBottom + " " + cs.paddingLeft;
+    el.style.overflow = "hidden";
+    el.style.background = cs.backgroundColor;
+    el.style.willChange = "transform";
+  });
+  homeEl.style.zIndex = "40";
+  curEl.style.zIndex = "42";
+  curEl.style.boxShadow = "-12px 0 24px rgba(0,0,0,.18)";
+  var dim = document.createElement("div");
+  dim.style.cssText = "position:fixed;top:0;left:0;right:0;bottom:0;background:#000;opacity:.25;z-index:41;pointer-events:none;will-change:opacity";
+  g.dim = dim;
+  document.body.appendChild(dim);
+  swipeSetX(g, 0);
+}
+function swipeFinish(g, goHome) {
+  swipeSuppressClickUntil = Date.now() + 400;
+  var done = false;
+  function fin() { if (!done) { done = true; swipeCleanup(g, goHome); } }
+  try {
+    var tr = "transform .28s cubic-bezier(.32,.72,.35,1)";
+    g.curEl.style.transition = tr;
+    g.homeEl.style.transition = tr;
+    g.dim.style.transition = "opacity .28s";
+    g.curEl.addEventListener("transitionend", fin);
+    swipeSetX(g, goHome ? g.W : 0);
+    setTimeout(fin, 340);
+  } catch (err) { fin(); }
+}
+document.addEventListener("touchstart", function (e) {
+  if (swipeBusy || edgeSwipe) return;
+  if (curView !== "detail" && curView !== "compare") return;
+  if (e.touches.length !== 1) return;
+  var t = e.touches[0];
+  if (!t || t.clientX > 24) return;
+  edgeSwipe = { id: t.identifier, view: curView, x0: t.clientX, y0: t.clientY, dx: 0, locked: false,
+                samples: [{ x: t.clientX, t: Date.now() }] };
+  /* 首页露出前先刷新成最新数据；编辑排序中不动，避免打断拖动状态 */
+  if (!editMode) {
+    fetch("/api/state").then(function (r) { return r.json(); }).then(function (d) { if (!editMode) render(d); }).catch(function () {});
+    fetch("/api/events").then(function (r) { return r.json(); }).then(renderEvents).catch(function () {});
+    fetch("/api/pairing").then(function (r) { return r.json(); }).then(renderPairing).catch(function () {});
+  }
 }, { passive: true });
-document.addEventListener("touchcancel", function () { edgeSwipe = null; }, { passive: true });
+document.addEventListener("touchmove", function (e) {
+  var g = edgeSwipe;
+  if (!g) return;
+  var t = null;
+  for (var i = 0; i < e.touches.length; i++) if (e.touches[i].identifier === g.id) t = e.touches[i];
+  if (!t) return;
+  var dx = t.clientX - g.x0, dy = t.clientY - g.y0;
+  if (!g.locked) {
+    if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) { edgeSwipe = null; return; }  /* 竖滑意图：放行滚动 */
+    if (dx <= 10 || dx <= Math.abs(dy)) return;
+    try {
+      g.locked = true;
+      swipeBusy = true;
+      swipeSetup(g);
+    } catch (err) { swipeCleanup(g, false); return; }
+  }
+  if (e.cancelable) e.preventDefault();
+  g.dx = Math.max(0, Math.min(g.W, dx));
+  g.samples.push({ x: t.clientX, t: Date.now() });
+  while (g.samples.length > 2 && Date.now() - g.samples[0].t > 120) g.samples.shift();
+  try { swipeSetX(g, g.dx); } catch (err) { swipeCleanup(g, false); }
+}, { passive: false });
+function swipeEnd(e, cancelled) {
+  var g = edgeSwipe;
+  if (!g) return;
+  var t = null;
+  for (var i = 0; i < e.changedTouches.length; i++) if (e.changedTouches[i].identifier === g.id) t = e.changedTouches[i];
+  if (!t) return;
+  if (!g.locked) { edgeSwipe = null; return; }
+  edgeSwipe = null;   /* 动画期间 swipeBusy 继续挡新触摸与自动刷新，cleanup 时释放 */
+  g.dx = Math.max(0, Math.min(g.W, t.clientX - g.x0));
+  g.samples.push({ x: t.clientX, t: Date.now() });
+  while (g.samples.length > 1 && Date.now() - g.samples[0].t > 120) g.samples.shift();
+  var v = 0, s = g.samples;
+  if (s.length >= 2 && s[s.length - 1].t > s[0].t) v = (s[s.length - 1].x - s[0].x) / (s[s.length - 1].t - s[0].t);
+  swipeFinish(g, !cancelled && (g.dx > g.W * 0.4 || v > 0.55));
+}
+document.addEventListener("touchend", function (e) { swipeEnd(e, false); }, { passive: true });
+document.addEventListener("touchcancel", function (e) { swipeEnd(e, true); }, { passive: true });
 var clickGuard = { x: 0, y: 0 };
 gridEl.addEventListener("pointerdown", function (e) { clickGuard = { x: e.clientX, y: e.clientY }; });
 gridEl.addEventListener("click", function (e) {
@@ -1693,6 +1815,7 @@ gridEl.addEventListener("click", function (e) {
 tick();
 setInterval(tick, 5000);
 setInterval(function () {
+  if (swipeBusy) return;
   if (curView === "detail") loadDetail();
   else if (curView === "compare") loadCompare();
 }, 60000);
@@ -4442,7 +4565,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261214.4）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261214.5）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
