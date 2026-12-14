@@ -148,6 +148,8 @@ def db():
     conn.execute("CREATE TABLE IF NOT EXISTS events (ts INTEGER, server_id TEXT, kind TEXT, text TEXT)")
     conn.execute("CREATE TABLE IF NOT EXISTS pairing (agent_id TEXT PRIMARY KEY, hostname TEXT, ip TEXT, first_ts INTEGER, last_ts INTEGER)")
     conn.execute("CREATE TABLE IF NOT EXISTS bindings (agent_id TEXT PRIMARY KEY, server_id TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS history (server_id TEXT, ts INTEGER, cpu_pct REAL, mem_pct REAL, disk_pct REAL, rx_speed REAL, tx_speed REAL, ping1 REAL, ping2 REAL, ping3 REAL, loss1 REAL, loss2 REAL, loss3 REAL)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_history ON history(server_id, ts)")
     return conn
 
 
@@ -214,6 +216,263 @@ def db_sla(server_id, now_ts):
     valid = [b for b in blocks if b is not None]
     pct = (sum(valid) / len(valid) * 100) if valid else 0.0
     return pct, blocks
+
+
+# ---------- 历史采样（单机详情 / 全部对比） ----------
+# 服务器固定配色：按配置顺序分配，前三台是蓝/橙/绿，任何视图、刷新后都不变
+SERVER_COLORS = ["#3a7cc0", "#e67e22", "#1d9e5f", "#9b59b6", "#d94f4f", "#16a085", "#b8860b", "#5d6d7e"]
+# 时间范围 -> (总秒数, 分桶秒数)：24h 按 1 分钟、7d 按 10 分钟、30d 按 1 小时聚合
+HIST_RANGES = {"24h": (24 * 3600, 60), "7d": (7 * 24 * 3600, 600), "30d": (30 * 24 * 3600, 3600)}
+HIST_COLS = ["cpu_pct", "mem_pct", "disk_pct", "rx_speed", "tx_speed",
+             "ping1", "ping2", "ping3", "loss1", "loss2", "loss3"]
+_CARRIER_IDX = {"电信": 0, "联通": 1, "移动": 2}
+_HIST_PRUNE = {"t": 0}
+
+
+def server_color(idx):
+    return SERVER_COLORS[idx % len(SERVER_COLORS)]
+
+
+def _num_or_none(v):
+    try:
+        if v is None:
+            return None
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _round2(v):
+    return None if v is None else round(float(v), 2)
+
+
+def history_prune():
+    """删掉 35 天前的历史采样。"""
+    try:
+        conn = db()
+        conn.execute("DELETE FROM history WHERE ts < ?", (int(time.time()) - 35 * 24 * 3600,))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+    _HIST_PRUNE["t"] = int(time.time())
+
+
+def history_maybe_prune():
+    """上报时顺手清理，每天至多跑一次。"""
+    if int(time.time()) - _HIST_PRUNE["t"] >= 24 * 3600:
+        history_prune()
+
+
+def history_store(srv, payload, now, rx_speed, tx_speed):
+    """存一条历史采样：每台服务器每分钟至多一条，20s/60s 两种上报间隔存出来一致。
+    延迟超时存 NULL（图表上是断点），绝不存 0 冒充。"""
+    minute = now // 60
+    with LOCK:
+        st = STATE.setdefault(srv["id"], {"speed_hist": []})
+        if st.get("hist_min") == minute:
+            return
+        st["hist_min"] = minute
+    cpu = _num_or_none(payload.get("cpu_pct"))
+    mem_total = _num_or_none(payload.get("mem_total"))
+    mem_used = _num_or_none(payload.get("mem_used"))
+    disk_total = _num_or_none(payload.get("disk_total"))
+    disk_used = _num_or_none(payload.get("disk_used"))
+    mem_pct = (mem_used / mem_total * 100) if (mem_total and mem_used is not None) else None
+    disk_pct = (disk_used / disk_total * 100) if (disk_total and disk_used is not None) else None
+    pings = [None, None, None]
+    losses = [None, None, None]
+    for i, p in enumerate(payload.get("pings") or []):
+        if not isinstance(p, dict):
+            continue
+        idx = _CARRIER_IDX.get(str(p.get("label") or ""), i if i < 3 else None)
+        if idx is None or idx > 2:
+            continue
+        pings[idx] = _num_or_none(p.get("ms"))
+        losses[idx] = _num_or_none(p.get("loss"))
+    try:
+        conn = db()
+        conn.execute(
+            "INSERT INTO history VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (srv["id"], now, cpu, mem_pct, disk_pct, rx_speed, tx_speed,
+             pings[0], pings[1], pings[2], losses[0], losses[1], losses[2]),
+        )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+def history_buckets(server_id, from_ts, bucket):
+    """按时间桶聚合：每桶每指标返回 (avg, max)，峰值不被平均掉。"""
+    sel = ", ".join("AVG(%s), MAX(%s)" % (c, c) for c in HIST_COLS)
+    conn = db()
+    rows = conn.execute(
+        "SELECT (ts/%d)*%d AS b, %s FROM history WHERE server_id=? AND ts>=? GROUP BY b ORDER BY b"
+        % (bucket, bucket, sel),
+        (server_id, from_ts),
+    ).fetchall()
+    conn.close()
+    out = []
+    for r in rows:
+        d = {"ts": r[0]}
+        for i, c in enumerate(HIST_COLS):
+            d[c] = (r[1 + i * 2], r[2 + i * 2])
+        out.append(d)
+    return out
+
+
+def _series(buckets, col):
+    return [[b["ts"], _round2(b[col][0]), _round2(b[col][1])] for b in buckets]
+
+
+def _loss_value(l1, l2, l3):
+    """一条采样的平均丢包：三网里有数据的取平均，全无数据返回 None。"""
+    vals = [v for v in (l1, l2, l3) if v is not None]
+    return sum(vals) / len(vals) if vals else None
+
+
+def _loss_buckets(server_id, from_ts, bucket):
+    """平均丢包按桶聚合（avg + max），口径和 _loss_stats 一致。"""
+    conn = db()
+    rows = conn.execute(
+        "SELECT ts, loss1, loss2, loss3 FROM history WHERE server_id=? AND ts>=? ORDER BY ts",
+        (server_id, from_ts)).fetchall()
+    conn.close()
+    agg = {}
+    for ts, l1, l2, l3 in rows:
+        v = _loss_value(l1, l2, l3)
+        if v is None:
+            continue
+        b = (ts // bucket) * bucket
+        a = agg.setdefault(b, [0.0, 0, None])
+        a[0] += v
+        a[1] += 1
+        a[2] = v if a[2] is None or v > a[2] else a[2]
+    return [[b, _round2(agg[b][0] / agg[b][1]), _round2(agg[b][2])] for b in sorted(agg)]
+
+
+def _metric_stats(server_id, col, from_ts):
+    """返回 (晚高峰平均, 全天平均, 峰值)。晚高峰 = 北京时间 20:00–23:00，
+    显式 UTC+8 换算，不受面板机时区影响。"""
+    conn = db()
+    row = conn.execute(
+        "SELECT AVG(%s), MAX(%s), "
+        "AVG(CASE WHEN ((ts+28800)/3600)%%24 >= 20 AND ((ts+28800)/3600)%%24 < 23 THEN %s END) "
+        "FROM history WHERE server_id=? AND ts>=?" % (col, col, col),
+        (server_id, from_ts)).fetchone()
+    conn.close()
+    return row[2], row[0], row[1]
+
+
+def _loss_stats(server_id, from_ts):
+    """平均丢包的 (晚高峰平均, 全天平均, 峰值)，晚高峰同样按北京时间。"""
+    conn = db()
+    rows = conn.execute(
+        "SELECT ts, loss1, loss2, loss3 FROM history WHERE server_id=? AND ts>=?",
+        (server_id, from_ts)).fetchall()
+    conn.close()
+    all_vals, evening_vals, peak = [], [], None
+    for ts, l1, l2, l3 in rows:
+        v = _loss_value(l1, l2, l3)
+        if v is None:
+            continue
+        all_vals.append(v)
+        if peak is None or v > peak:
+            peak = v
+        if 20 <= ((ts + 28800) // 3600) % 24 < 23:
+            evening_vals.append(v)
+    day_avg = sum(all_vals) / len(all_vals) if all_vals else None
+    evening = sum(evening_vals) / len(evening_vals) if evening_vals else None
+    return evening, day_avg, peak
+
+
+def history_api(cfg, server_id, range_key):
+    """单机详情数据：分桶序列（avg+max）+ 概览统计。找不到服务器返回 None。"""
+    if range_key not in HIST_RANGES:
+        range_key = "24h"
+    span, bucket = HIST_RANGES[range_key]
+    now = int(time.time())
+    from_ts = now - span
+    srv, color = None, SERVER_COLORS[0]
+    for i, s in enumerate(cfg.get("servers", [])):
+        if s.get("id") == server_id:
+            srv, color = s, server_color(i)
+            break
+    if srv is None:
+        return None
+    buckets = history_buckets(server_id, from_ts, bucket)
+    series = {
+        "cpu": _series(buckets, "cpu_pct"),
+        "mem": _series(buckets, "mem_pct"),
+        "rx": _series(buckets, "rx_speed"),
+        "tx": _series(buckets, "tx_speed"),
+        "ping1": _series(buckets, "ping1"),
+        "ping2": _series(buckets, "ping2"),
+        "ping3": _series(buckets, "ping3"),
+        "loss": _loss_buckets(server_id, from_ts, bucket),
+    }
+    conn = db()
+    row = conn.execute(
+        "SELECT COUNT(*), MIN(ts), AVG(cpu_pct), MAX(cpu_pct), MAX(tx_speed), AVG(ping1), AVG(ping3) "
+        "FROM history WHERE server_id=? AND ts>=?", (server_id, from_ts)).fetchone()
+    conn.close()
+    cnt, first_ts = row[0], row[1]
+    online_pct = None
+    if cnt and first_ts:
+        # 在线率按“有数据以来的时长”算：刚升级时 30 天图不会因为没历史显得全是离线
+        span_min = max(1.0, (now - max(from_ts, first_ts)) / 60.0)
+        online_pct = min(100.0, cnt / span_min * 100)
+    loss_avg = _loss_stats(server_id, from_ts)[1]
+    stats = {
+        "online_pct": _round2(online_pct),
+        "cpu_avg": _round2(row[2]),
+        "cpu_peak": _round2(row[3]),
+        "tx_peak": _round2(row[4]),
+        "ping1_avg": _round2(row[5]),
+        "ping3_avg": _round2(row[6]),
+        "loss_avg": _round2(loss_avg),
+        "samples": cnt,
+    }
+    return {"id": server_id, "name": srv.get("name", server_id), "color": color,
+            "range": range_key, "bucket": bucket, "from": from_ts, "to": now,
+            "series": series, "stats": stats}
+
+
+COMPARE_METRICS = {"ping1": "ping1", "ping2": "ping2", "ping3": "ping3",
+                   "cpu": "cpu_pct", "tx_speed": "tx_speed"}  # loss 单独算（三网平均）
+
+
+def compare_api(cfg, metric, range_key):
+    """全部对比数据：每台一条分桶序列 + 晚高峰平均/全天平均/峰值 + 按晚高峰排的名次。"""
+    if metric != "loss" and metric not in COMPARE_METRICS:
+        metric = "ping1"
+    if range_key not in HIST_RANGES:
+        range_key = "24h"
+    span, bucket = HIST_RANGES[range_key]
+    now = int(time.time())
+    from_ts = now - span
+    col = COMPARE_METRICS.get(metric)
+    servers = []
+    for i, srv in enumerate(cfg.get("servers", [])):
+        if metric == "loss":
+            series = _loss_buckets(srv["id"], from_ts, bucket)
+            evening, day_avg, peak = _loss_stats(srv["id"], from_ts)
+        else:
+            series = _series(history_buckets(srv["id"], from_ts, bucket), col)
+            evening, day_avg, peak = _metric_stats(srv["id"], col, from_ts)
+        servers.append({
+            "id": srv["id"], "name": srv.get("name", srv["id"]),
+            "color": server_color(i), "series": series,
+            "evening_avg": _round2(evening), "day_avg": _round2(day_avg),
+            "peak": _round2(peak),
+        })
+    ranking = [s["id"] for s in sorted(
+        servers,
+        key=lambda s: (s["evening_avg"] is None,
+                       s["evening_avg"] if s["evening_avg"] is not None else 0))]
+    return {"metric": metric, "range": range_key, "bucket": bucket,
+            "from": from_ts, "to": now, "servers": servers, "ranking": ranking}
 
 
 # ---------- 告警推送 ----------
@@ -417,7 +676,8 @@ def handle_report(srv, payload, cfg=None):
     with LOCK:
         st = STATE.setdefault(srv["id"], {"speed_hist": []})
         rx_speed = tx_speed = 0.0
-        if "last_ts" in st:
+        had_last = "last_ts" in st
+        if had_last:
             dt = max(1, now - st["last_ts"])
             drx = rx - st["last_rx"]
             dtx = tx - st["last_tx"]
@@ -476,6 +736,10 @@ def handle_report(srv, payload, cfg=None):
                 if cfg.get("alerts", {}).get("enabled", True):
                     notify(cfg, msg)
                 db_add_event(srv["id"], "ip", msg)
+    if had_last:
+        # 速率是真算出来的才存历史采样（面板刚重启的第一条速率是假 0，不存）
+        history_store(srv, payload, now, rx_speed, tx_speed)
+        history_maybe_prune()
     db_insert_report(srv["id"], now, rx, tx)
 
 
@@ -510,7 +774,7 @@ def throttle_instruction(srv, now):
     }
 
 
-def server_view(srv, now):
+def server_view(srv, now, idx=0):
     st = STATE.get(srv["id"], {})
     p = st.get("payload", {})
     last_ts = st.get("last_ts", 0)
@@ -533,6 +797,7 @@ def server_view(srv, now):
     return {
         "id": srv["id"],
         "name": srv.get("name", srv["id"]),
+        "color": server_color(idx),
         "flag": srv.get("flag", ""),
         "country": srv.get("country", ""),
         "tags": srv.get("tags", []),
@@ -668,6 +933,41 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .throttlebar .pill2 { font-weight: 700; background: rgba(0,0,0,.08); border-radius: 6px; padding: 2px 8px; white-space: nowrap; }
   .throttlebar .info { flex: 1; }
   .unthrottle { flex: none; border: 0; border-radius: 8px; background: #dc2626; color: #fff; font-size: 13px; padding: 6px 12px; cursor: pointer; }
+  .cmpbtn { float: right; font-size: 13px; color: #fff; background: #2563eb; border: 1px solid #2563eb; border-radius: 999px; padding: 4px 14px; cursor: pointer; margin-right: 8px; }
+  .view { display: none; }
+  .view.on { display: block; }
+  .topbar { display: flex; align-items: center; gap: 10px; margin: 2px 2px 12px; flex-wrap: wrap; }
+  .backbtn { font-size: 14px; color: #2563eb; background: none; border: 0; cursor: pointer; padding: 4px 2px; white-space: nowrap; }
+  .viewtitle { font-size: 17px; font-weight: 700; color: #1f2937; display: flex; align-items: center; gap: 7px; }
+  .seg { display: inline-flex; background: #e7edf2; border-radius: 9px; padding: 2px; gap: 2px; flex-wrap: wrap; }
+  .seg button { border: 0; background: transparent; color: #54687c; font-size: 13px; padding: 5px 12px; border-radius: 7px; cursor: pointer; white-space: nowrap; }
+  .seg button.on { background: #fff; color: #1f2937; font-weight: 600; box-shadow: 0 1px 3px rgba(30,50,80,.18); }
+  .switcher { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+  .switcher button { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #54687c; background: #fff; border: 1px solid #dde4ea; border-radius: 999px; padding: 5px 12px; cursor: pointer; }
+  .switcher button.on { color: #1f2937; font-weight: 700; border-color: #2563eb; box-shadow: 0 0 0 1px #2563eb inset; }
+  .cdot { width: 9px; height: 9px; border-radius: 50%; flex: none; display: inline-block; }
+  .minitags { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 2px 12px; }
+  .minitags span { font-size: 12.5px; color: #54687c; background: #fff; border: 1px solid #dde4ea; border-radius: 999px; padding: 4px 12px; }
+  .minitags b { color: #2b3440; }
+  .chartcard { background: #fff; border: 1px solid #dde4ea; border-radius: 14px; padding: 14px 16px 10px; box-shadow: 0 1px 3px rgba(30,50,80,.05); margin-bottom: 14px; }
+  .charthead { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+  .charthead .t { font-size: 14.5px; font-weight: 700; color: #1f2937; }
+  .charthead .note { font-size: 12px; color: #8a97a5; }
+  .charthead .peak { margin-left: auto; font-size: 12.5px; color: #54687c; }
+  .charthead .peak b { color: #2b3440; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px; color: #54687c; margin: 2px 0 6px; }
+  .legend .li { display: inline-flex; align-items: center; gap: 6px; }
+  .legend b { color: #2b3440; font-weight: 600; }
+  .empty { text-align: center; color: #8a97a5; font-size: 13px; padding: 42px 0; }
+  .ranktable { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .ranktable th { text-align: right; color: #8a97a5; font-weight: 500; padding: 6px 8px; border-bottom: 1px solid #e7edf2; white-space: nowrap; }
+  .ranktable th:first-child { text-align: left; }
+  .ranktable td { text-align: right; color: #2b3440; padding: 8px; border-bottom: 1px dashed #edf1f4; white-space: nowrap; }
+  .ranktable td:first-child { text-align: left; font-weight: 600; }
+  .ranktag { font-size: 11px; border-radius: 5px; padding: 1px 6px; margin-left: 6px; font-weight: 600; }
+  .ranktag.best { color: #1d9e5f; background: #e7f7ee; }
+  .ranktag.worst { color: #b3352a; background: #fdeceb; }
+  .cmpnote { font-size: 12.5px; color: #8a97a5; margin: 0 2px 12px; }
   @media (prefers-color-scheme: dark) {
     body { background: #000; color: #e5e5ea; }
     h1 { color: #e5e5ea; }
@@ -718,16 +1018,43 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .drop-ph { border-color: #48484a; background: rgba(255,255,255,.05); }
     .dot.off { background: #48484a; }
     body.editing .card.dragging { box-shadow: 0 10px 24px rgba(0,0,0,.6); }
+    .cmpbtn { background: #0a84ff; border-color: #0a84ff; }
+    .backbtn { color: #5ac8fa; }
+    .viewtitle { color: #fff; }
+    .seg { background: #2c2c2e; }
+    .seg button { color: #aeaeb2; }
+    .seg button.on { background: #48484a; color: #fff; box-shadow: none; }
+    .switcher button { color: #aeaeb2; background: #1c1c1e; border-color: #38383a; }
+    .switcher button.on { color: #fff; border-color: #0a84ff; box-shadow: 0 0 0 1px #0a84ff inset; }
+    .minitags span { color: #aeaeb2; background: #1c1c1e; border-color: #38383a; }
+    .minitags b { color: #fff; }
+    .chartcard { background: #1c1c1e; border-color: #38383a; box-shadow: none; }
+    .charthead .t { color: #fff; }
+    .charthead .note { color: #8e8e93; }
+    .charthead .peak { color: #aeaeb2; }
+    .charthead .peak b { color: #fff; }
+    .legend { color: #aeaeb2; }
+    .legend b { color: #fff; }
+    .empty { color: #8e8e93; }
+    .ranktable th { color: #8e8e93; border-bottom-color: #38383a; }
+    .ranktable td { color: #e5e5ea; border-bottom-color: #2c2c2e; }
+    .ranktag.best { color: #4ade80; background: #1c3a26; }
+    .ranktag.worst { color: #ff8a80; background: #3d1f1c; }
+    .cmpnote { color: #8e8e93; }
   }
 </style>
 </head>
 <body>
-<h1><button class="sortbtn" id="sortBtn" type="button">排序</button>__SITE_TITLE__<small id="clock"></small></h1>
+<div id="viewHome" class="view on">
+<h1><button class="sortbtn" id="sortBtn" type="button">排序</button><button class="cmpbtn" id="cmpBtn" type="button">全部对比</button>__SITE_TITLE__<small id="clock"></small></h1>
 <div class="pairbar" id="pairbar"></div>
 <div class="sortbar" id="sortbar">拖动卡片调整顺序，松手自动保存，点右上角“完成”退出</div>
 <div class="summary" id="summary"></div>
 <div class="grid" id="grid"></div>
 <div class="events"><h2>最近事件</h2><div id="events"><div class="ev">暂无事件</div></div></div>
+</div>
+<div id="viewDetail" class="view"></div>
+<div id="viewCompare" class="view"></div>
 <script>
 function fmtBytes(n, dec) {
   if (n === null || n === undefined) return "-";
@@ -770,6 +1097,7 @@ function esc(s) {
   return String(s === null || s === undefined ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function render(servers) {
+  lastServers = servers;
   document.getElementById("clock").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN");
   const onlineN = servers.filter(s => s.online).length;
   let totalUsed = 0; servers.forEach(s => { totalUsed += s.monthly.used || 0; });
@@ -844,7 +1172,7 @@ function renderPairing(list) {
   bar.innerHTML = "⏳ 有 <b>" + list.length + "</b> 台 Agent 在等绑定：" + list.map(x => esc(x.hostname) + "（" + esc(x.ip) + "）").join("、") + " —— 去面板机运行 setup.sh，在「服务器管理 → 待绑定的 Agent」里批准";
 }
 function tick() {
-  if (editMode) return;
+  if (editMode || curView !== "home") return;
   fetch("/api/state").then(r => r.json()).then(render).catch(function () {});
   fetch("/api/events").then(r => r.json()).then(renderEvents).catch(function () {});
   fetch("/api/pairing").then(r => r.json()).then(renderPairing).catch(function () {});
@@ -1006,8 +1334,237 @@ function endDrag(save) {
 }
 gridEl.addEventListener("pointerup", function () { endDrag(true); });
 gridEl.addEventListener("pointercancel", function () { endDrag(false); });
+
+/* ---------- 单机详情 / 全部对比 ---------- */
+var curView = "home";
+var lastServers = [];
+var detailId = null, detailRange = "24h";
+var cmpMetric = "ping1", cmpRange = "24h";
+var RANGES = [{ k: "24h", label: "24小时" }, { k: "7d", label: "7天" }, { k: "30d", label: "30天" }];
+var CMP_METRICS = [
+  { k: "ping1", label: "电信延迟", fmt: function (v) { return v === null ? "—" : Math.round(v) + " ms"; }, yfmt: function (v) { return Math.round(v) + ""; } },
+  { k: "ping2", label: "联通延迟", fmt: function (v) { return v === null ? "—" : Math.round(v) + " ms"; }, yfmt: function (v) { return Math.round(v) + ""; } },
+  { k: "ping3", label: "移动延迟", fmt: function (v) { return v === null ? "—" : Math.round(v) + " ms"; }, yfmt: function (v) { return Math.round(v) + ""; } },
+  { k: "loss", label: "平均丢包", fmt: function (v) { return v === null ? "—" : v.toFixed(1) + "%"; }, yfmt: function (v) { return v.toFixed(0) + "%"; } },
+  { k: "cpu", label: "CPU", fmt: function (v) { return v === null ? "—" : v.toFixed(1) + "%"; }, yfmt: function (v) { return v.toFixed(0) + "%"; } },
+  { k: "tx_speed", label: "上行速率", fmt: function (v) { return v === null ? "—" : fmtSpeed(v); }, yfmt: function (v) { return fmtSpeed(v); } }
+];
+function cmpMetricDef() {
+  for (var i = 0; i < CMP_METRICS.length; i++) if (CMP_METRICS[i].k === cmpMetric) return CMP_METRICS[i];
+  return CMP_METRICS[0];
+}
+function showView(name) {
+  curView = name;
+  document.getElementById("viewHome").classList.toggle("on", name === "home");
+  document.getElementById("viewDetail").classList.toggle("on", name === "detail");
+  document.getElementById("viewCompare").classList.toggle("on", name === "compare");
+  window.scrollTo(0, 0);
+  if (name === "home") tick();
+}
+function fmtBJ(ts, range) {
+  /* 北京时间（UTC+8）显式换算，不受看面板的设备时区影响 */
+  var d = new Date((ts + 8 * 3600) * 1000);
+  var hh = ("0" + d.getUTCHours()).slice(-2), mm = ("0" + d.getUTCMinutes()).slice(-2);
+  if (range === "24h") return hh + ":" + mm;
+  return (d.getUTCMonth() + 1) + "-" + d.getUTCDate() + " " + hh + ":" + mm;
+}
+function segHTML(items, cur, fn) {
+  return '<span class="seg">' + items.map(function (it) {
+    return '<button type="button" class="' + (it.k === cur ? "on" : "") + '" onclick="' + fn + '(\'' + it.k + '\')">' + it.label + '</button>';
+  }).join("") + '</span>';
+}
+function hasData(seriesList) {
+  return seriesList.some(function (s) {
+    return s.points.some(function (p) { return p[1] !== null && p[1] !== undefined; });
+  });
+}
+function lineChart(seriesList, opts) {
+  /* 手写 SVG 折线图：points = [[ts, avg, max], ...]，avg 为 null 或缺桶处断开 */
+  if (!hasData(seriesList)) return '<div class="empty">暂无历史数据，升级后开始积累，过一会儿再看</div>';
+  var W = 720, H = opts.height || 190, L = 46, R = 10, T = 10, B = 24;
+  var iw = W - L - R, ih = H - T - B;
+  var from = opts.from, to = opts.to, bucket = opts.bucket || 60;
+  var yMax = opts.yMaxFixed || 0;
+  if (!yMax) {
+    seriesList.forEach(function (s) {
+      s.points.forEach(function (p) {
+        var v = (p[2] !== null && p[2] !== undefined) ? p[2] : p[1];
+        if (v !== null && v !== undefined && v > yMax) yMax = v;
+      });
+    });
+    yMax = yMax * 1.15 || 1;
+  }
+  function X(ts) { return L + (ts - from) / (to - from) * iw; }
+  function Y(v) { return T + ih - Math.min(v, yMax) / yMax * ih; }
+  var out = '<svg width="100%" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" style="display:block">';
+  for (var g = 0; g <= 3; g++) {
+    var gv = yMax * g / 3, gy = Y(gv);
+    out += '<line x1="' + L + '" y1="' + gy.toFixed(1) + '" x2="' + (W - R) + '" y2="' + gy.toFixed(1) + '" stroke="rgba(138,151,165,.28)" stroke-width="1"/>';
+    out += '<text x="' + (L - 5) + '" y="' + (gy + 4).toFixed(1) + '" font-size="11" fill="#8a97a5" text-anchor="end">' + opts.yFmt(gv) + '</text>';
+  }
+  for (var t = 0; t <= 4; t++) {
+    var ts = from + (to - from) * t / 4;
+    out += '<text x="' + X(ts).toFixed(1) + '" y="' + (H - 6) + '" font-size="11" fill="#8a97a5" text-anchor="middle">' + fmtBJ(ts, opts.range) + '</text>';
+  }
+  if (opts.bars && opts.bars.points.length) {
+    var bMax = 10;
+    opts.bars.points.forEach(function (p) { if (p[1] !== null && p[1] > bMax) bMax = p[1]; });
+    var bw = Math.max(1, bucket / (to - from) * iw);
+    opts.bars.points.forEach(function (p) {
+      if (p[1] === null || p[1] === undefined || p[1] <= 0) return;
+      var bh = Math.min(p[1], bMax) / bMax * ih;
+      out += '<rect x="' + X(p[0]).toFixed(1) + '" y="' + (T + ih - bh).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + bh.toFixed(1) + '" fill="#dd5f4e" opacity="0.28"/>';
+    });
+  }
+  function pathFor(points, idx) {
+    var d = "", pen = false, prevTs = null;
+    points.forEach(function (p) {
+      var v = p[idx];
+      if (v === null || v === undefined || (prevTs !== null && p[0] - prevTs > bucket * 1.6)) pen = false;
+      if (v !== null && v !== undefined) {
+        d += (pen ? " L" : " M") + X(p[0]).toFixed(1) + " " + Y(v).toFixed(1);
+        pen = true;
+      }
+      prevTs = p[0];
+    });
+    return d;
+  }
+  seriesList.forEach(function (s) {
+    if (opts.showMax) {
+      var dm = pathFor(s.points, 2);
+      if (dm) out += '<path d="' + dm + '" fill="none" stroke="' + s.color + '" stroke-width="1" opacity="0.3" stroke-dasharray="3 3"/>';
+    }
+    var d = pathFor(s.points, 1);
+    if (d) out += '<path d="' + d + '" fill="none" stroke="' + s.color + '" stroke-width="1.8" stroke-linejoin="round"/>';
+  });
+  out += '</svg>';
+  return out;
+}
+function legendHTML(items) {
+  return '<div class="legend">' + items.map(function (it) {
+    return '<span class="li"><span class="cdot" style="background:' + it.color + '"></span>' + esc(it.name) +
+      (it.extra ? ' <b>' + it.extra + '</b>' : '') + '</span>';
+  }).join("") + '</div>';
+}
+function openDetail(id) {
+  detailId = id;
+  showView("detail");
+  loadDetail();
+}
+function setDetailRange(r) { detailRange = r; loadDetail(); }
+function switchDetail(id) { detailId = id; loadDetail(); }
+function loadDetail() {
+  var box = document.getElementById("viewDetail");
+  fetch("/api/history?id=" + encodeURIComponent(detailId) + "&range=" + detailRange)
+    .then(function (r) { return r.json(); })
+    .then(function (d) { if (curView === "detail" && d && d.series) renderDetail(d); })
+    .catch(function () { box.innerHTML = '<div class="topbar"><button class="backbtn" onclick="showView(\'home\')">‹ 返回</button></div><div class="empty">加载失败，检查网络后重试</div>'; });
+}
+function renderDetail(d) {
+  var st = d.stats || {};
+  function pct(v) { return v === null || v === undefined ? "—" : v.toFixed(1) + "%"; }
+  function ms(v) { return v === null || v === undefined ? "—" : Math.round(v) + " ms"; }
+  var switcher = '<span class="switcher">' + lastServers.map(function (s) {
+    return '<button type="button" class="' + (s.id === detailId ? "on" : "") + '" onclick="switchDetail(\'' + s.id + '\')">' +
+      '<span class="cdot" style="background:' + (s.color || "#888") + '"></span>' + esc(s.name) + '</button>';
+  }).join("") + '</span>';
+  var base = { from: d.from, to: d.to, bucket: d.bucket, range: d.range, showMax: true };
+  var cpuChart = lineChart([
+    { name: "CPU", color: "#3a7cc0", points: d.series.cpu },
+    { name: "内存", color: "#1d9e5f", points: d.series.mem }
+  ], Object.assign({}, base, { yMaxFixed: 100, yFmt: function (v) { return v.toFixed(0) + "%"; } }));
+  var netChart = lineChart([
+    { name: "上行", color: "#e67e22", points: d.series.tx },
+    { name: "下行", color: "#3a7cc0", points: d.series.rx }
+  ], Object.assign({}, base, { yFmt: function (v) { return fmtSpeed(v); } }));
+  var pingChart = lineChart([
+    { name: "电信", color: "#3a7cc0", points: d.series.ping1 },
+    { name: "联通", color: "#e67e22", points: d.series.ping2 },
+    { name: "移动", color: "#1d9e5f", points: d.series.ping3 }
+  ], Object.assign({}, base, {
+    yFmt: function (v) { return Math.round(v) + ""; },
+    bars: { points: d.series.loss }
+  }));
+  document.getElementById("viewDetail").innerHTML =
+    '<div class="topbar"><button class="backbtn" onclick="showView(\'home\')">‹ 返回</button>' +
+    '<span class="viewtitle"><span class="cdot" style="background:' + d.color + '"></span>' + esc(d.name) + '</span>' +
+    switcher + segHTML(RANGES, detailRange, "setDetailRange") + '</div>' +
+    '<div class="minitags">' +
+    '<span>在线率 <b>' + pct(st.online_pct) + '</b></span>' +
+    '<span>平均 CPU <b>' + pct(st.cpu_avg) + '</b></span>' +
+    '<span>电信平均延迟 <b>' + ms(st.ping1_avg) + '</b></span>' +
+    '<span>移动平均延迟 <b>' + ms(st.ping3_avg) + '</b></span></div>' +
+    '<div class="chartcard"><div class="charthead"><span class="t">CPU / 内存</span>' +
+    '<span class="peak">CPU 峰值 <b>' + pct(st.cpu_peak) + '</b></span></div>' +
+    legendHTML([{ name: "CPU", color: "#3a7cc0" }, { name: "内存", color: "#1d9e5f" }]) + cpuChart + '</div>' +
+    '<div class="chartcard"><div class="charthead"><span class="t">网络速率</span>' +
+    '<span class="peak">上行峰值 <b>' + (st.tx_peak === null || st.tx_peak === undefined ? "—" : fmtSpeed(st.tx_peak)) + '</b></span></div>' +
+    legendHTML([{ name: "上行", color: "#e67e22" }, { name: "下行", color: "#3a7cc0" }]) + netChart + '</div>' +
+    '<div class="chartcard"><div class="charthead"><span class="t">三网延迟</span><span class="note">红色柱为平均丢包</span>' +
+    '<span class="peak">平均丢包 <b>' + pct(st.loss_avg) + '</b></span></div>' +
+    legendHTML([{ name: "电信", color: "#3a7cc0" }, { name: "联通", color: "#e67e22" }, { name: "移动", color: "#1d9e5f" }]) + pingChart + '</div>';
+}
+function openCompare() {
+  showView("compare");
+  loadCompare();
+}
+function setCmpMetric(m) { cmpMetric = m; loadCompare(); }
+function setCmpRange(r) { cmpRange = r; loadCompare(); }
+function loadCompare() {
+  var box = document.getElementById("viewCompare");
+  fetch("/api/compare?metric=" + cmpMetric + "&range=" + cmpRange)
+    .then(function (r) { return r.json(); })
+    .then(function (d) { if (curView === "compare" && d && d.servers) renderCompare(d); })
+    .catch(function () { box.innerHTML = '<div class="topbar"><button class="backbtn" onclick="showView(\'home\')">‹ 返回</button></div><div class="empty">加载失败，检查网络后重试</div>'; });
+}
+function renderCompare(d) {
+  var def = cmpMetricDef();
+  var chart = lineChart(d.servers.map(function (s) {
+    return { name: s.name, color: s.color, points: s.series };
+  }), { from: d.from, to: d.to, bucket: d.bucket, range: d.range, height: 220, yFmt: def.yfmt });
+  var legend = legendHTML(d.servers.map(function (s) {
+    return { name: s.name, color: s.color, extra: "平均 " + def.fmt(s.day_avg) };
+  }));
+  var byId = {};
+  d.servers.forEach(function (s) { byId[s.id] = s; });
+  var rows = d.ranking.map(function (id, i) {
+    var s = byId[id];
+    var tag = "";
+    if (d.ranking.length >= 2 && s.evening_avg !== null && s.evening_avg !== undefined) {
+      if (i === 0) tag = '<span class="ranktag best">晚高峰最稳</span>';
+      else if (i === d.ranking.length - 1) tag = '<span class="ranktag worst">晚高峰最差</span>';
+    }
+    return '<tr><td><span class="cdot" style="background:' + s.color + '"></span> ' + esc(s.name) + tag + '</td>' +
+      '<td>' + def.fmt(s.evening_avg) + '</td><td>' + def.fmt(s.day_avg) + '</td><td>' + def.fmt(s.peak) + '</td></tr>';
+  }).join("");
+  var note = (cmpMetric === "cpu" || cmpMetric === "tx_speed")
+    ? '<div class="cmpnote">这个指标比的是谁当时忙，不是性能。</div>' : "";
+  document.getElementById("viewCompare").innerHTML =
+    '<div class="topbar"><button class="backbtn" onclick="showView(\'home\')">‹ 返回</button>' +
+    '<span class="viewtitle">全部对比</span>' +
+    segHTML(CMP_METRICS, cmpMetric, "setCmpMetric") +
+    segHTML(RANGES, cmpRange, "setCmpRange") + '</div>' + note +
+    '<div class="chartcard"><div class="charthead"><span class="t">' + def.label + '</span>' +
+    '<span class="note">晚高峰为北京时间 20:00–23:00</span></div>' + legend + chart + '</div>' +
+    '<div class="chartcard"><div class="charthead"><span class="t">排名（按晚高峰平均，越小越好）</span></div>' +
+    '<table class="ranktable"><tr><th>服务器</th><th>晚高峰平均</th><th>全天平均</th><th>峰值</th></tr>' + rows + '</table></div>';
+}
+document.getElementById("cmpBtn").addEventListener("click", openCompare);
+var clickGuard = { x: 0, y: 0 };
+gridEl.addEventListener("pointerdown", function (e) { clickGuard = { x: e.clientX, y: e.clientY }; });
+gridEl.addEventListener("click", function (e) {
+  if (editMode) return;
+  if (Math.abs(e.clientX - clickGuard.x) > 10 || Math.abs(e.clientY - clickGuard.y) > 10) return;
+  if (e.target.closest("button")) return;
+  var c = e.target.closest(".card");
+  if (c) openDetail(c.getAttribute("data-id"));
+});
 tick();
 setInterval(tick, 5000);
+setInterval(function () {
+  if (curView === "detail") loadDetail();
+  else if (curView === "compare") loadCompare();
+}, 60000);
 </script>
 </body>
 </html>
@@ -1198,7 +1755,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self._auth_ok():
                 return self._need_auth()
             now = int(time.time())
-            data = [server_view(s, now) for s in self.cfg.get("servers", [])]
+            data = [server_view(s, now, i) for i, s in enumerate(self.cfg.get("servers", []))]
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1231,6 +1788,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif path == "/api/history":
+            if not self._auth_ok():
+                return self._need_auth()
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            data = history_api(self.cfg, (qs.get("id") or [""])[0], (qs.get("range") or ["24h"])[0])
+            if data is None:
+                return self._send_json({"status": "error"}, 404)
+            return self._send_json(data)
+        elif path == "/api/compare":
+            if not self._auth_ok():
+                return self._need_auth()
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            data = compare_api(self.cfg, (qs.get("metric") or ["ping1"])[0], (qs.get("range") or ["24h"])[0])
+            return self._send_json(data)
         elif path == "/dl/agent.sh":
             # agent 自更新用的下载口：凭 agent token 取，不用面板登录。文件本身不含任何密钥。
             token = self.headers.get("X-Agent-Token", "")
@@ -2038,6 +2609,7 @@ def remove_server(server_id):
         conn = db()
         conn.execute("DELETE FROM reports WHERE server_id=?", (server_id,))
         conn.execute("DELETE FROM monthly WHERE server_id=?", (server_id,))
+        conn.execute("DELETE FROM history WHERE server_id=?", (server_id,))
         conn.execute("DELETE FROM sent_alerts WHERE key LIKE ?", ("traffic:" + server_id + ":%",))
         conn.execute("DELETE FROM sent_alerts WHERE key=?", ("offline:" + server_id,))
         conn.execute("DELETE FROM bindings WHERE server_id=?", (server_id,))
@@ -2147,6 +2719,7 @@ def main():
         _migrate_password(cfg)
     except Exception:
         pass
+    history_prune()
     Handler.cfg = cfg
     try:
         _CFG_MTIME["t"] = os.path.getmtime(CONFIG_PATH)
