@@ -1016,7 +1016,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .view { display: none; }
   .view.on { display: block; }
   /* 电脑版详情/对比页居中限宽，版块不再贴满全屏；首页不限宽，手机宽度下不生效 */
-  #viewDetail, #viewCompare { max-width: 590px; margin: 0 auto; }
+  #viewDetail, #viewCompare { max-width: 800px; margin: 0 auto; }
   .topbar { display: flex; align-items: center; gap: 10px; margin: 2px 2px 12px; flex-wrap: wrap; }
   .backbtn { font-size: 20px; color: #2563eb; background: none; border: 0; cursor: pointer; padding: 8px 6px 8px 2px; white-space: nowrap; }
   .viewtitle { font-size: 17px; font-weight: 700; color: #1f2937; display: flex; align-items: center; gap: 7px; }
@@ -4572,7 +4572,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261214.8）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261214.9）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
