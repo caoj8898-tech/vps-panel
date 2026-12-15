@@ -20,7 +20,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -88,6 +88,44 @@ def _migrate_password(cfg):
             save_config(cfg)
         except Exception:
             pass
+
+
+def _is_oracle_server(srv):
+    """识别 Oracle 服务器：id 或名称含 oracle / 甲骨文。"""
+    text = ("%s %s" % (srv.get("id", ""), srv.get("name", ""))).lower()
+    return "oracle" in text or "甲骨文" in text
+
+
+def _migrate_period_tz(cfg):
+    """一次性迁移（20261215.1）：Oracle 的流量重置周期改按 UTC 计算，对齐官方
+    Always Free 出站流量的 UTC 自然月；其他服务器保持面板主机本地时间不变。
+    识别顺序：id/名称含 oracle 或甲骨文；找不到时退而用唯一一台
+    reset_day=1 且配额 10000GB 的服务器。已显式设置 period_tz 的不覆盖。
+    幂等：迁移标记写入 config 后不再重复执行；不清理流量历史/累计。"""
+    if cfg.get("period_tz_migrated_20261215"):
+        return
+    servers = cfg.get("servers", []) or []
+    matched = [srv for srv in servers if _is_oracle_server(srv)]
+    if len(matched) > 1:
+        strong = [srv for srv in matched
+                  if int(srv.get("reset_day", 1) or 1) == 1
+                  and float(srv.get("quota_gb", 0) or 0) >= 10000]
+        if strong:
+            matched = strong
+    if not matched:
+        fallback = [srv for srv in servers
+                    if int(srv.get("reset_day", 1) or 1) == 1
+                    and float(srv.get("quota_gb", 0) or 0) == 10000]
+        if len(fallback) == 1:
+            matched = fallback
+    for srv in matched:
+        if not srv.get("period_tz"):
+            srv["period_tz"] = "utc"
+    cfg["period_tz_migrated_20261215"] = True
+    try:
+        save_config(cfg)
+    except Exception:
+        pass
 
 
 _CFG_MTIME = {"t": None}
@@ -562,8 +600,7 @@ def check_alerts(cfg):
         # 流量阈值：每个阈值每个周期只发一次
         quota = float(srv.get("quota_gb", 0)) * (1000 ** 3)
         if quota > 0:
-            ps = period_start(now_dt, srv.get("reset_day", 1))
-            pkey = ps.strftime("%Y-%m-%d")
+            pkey = period_key(srv, now)
             mrx, mtx = db_get_monthly(sid, pkey)
             used = monthly_used(srv, pkey, mrx, mtx)
             pct = used / quota * 100
@@ -671,6 +708,34 @@ def next_reset(dt, reset_day):
     return ps.replace(year=year, month=month, day=day)
 
 
+def period_tz(srv):
+    """服务器流量重置周期时区：utc=按 UTC 零点重置（Oracle 对齐官方），
+    其他/未设置=面板主机本地时间（原有行为不变）。"""
+    return "utc" if str((srv or {}).get("period_tz", "")).strip().lower() == "utc" else "local"
+
+
+def period_now(srv, ts=None):
+    """当前时刻在该服务器重置时区下的墙钟时间（naive datetime，
+    供 period_start/next_reset 做日期边界判断）。"""
+    if ts is None:
+        ts = time.time()
+    if period_tz(srv) == "utc":
+        return datetime.fromtimestamp(ts, timezone.utc).replace(tzinfo=None)
+    return datetime.fromtimestamp(ts)
+
+
+def period_key(srv, ts=None):
+    return period_start(period_now(srv, ts), srv.get("reset_day", 1)).strftime("%Y-%m-%d")
+
+
+def next_reset_ts(srv, ts=None):
+    """下次重置的 Unix 时间戳（UTC 服务器按 UTC 零点换算，避免本地时区误读）。"""
+    nr = next_reset(period_now(srv, ts), srv.get("reset_day", 1))
+    if period_tz(srv) == "utc":
+        return int(nr.replace(tzinfo=timezone.utc).timestamp())
+    return int(nr.timestamp())
+
+
 def clean_sysinfo(v):
     """架构/虚拟化字符串清洗：只放行短小的白名单字符集，防伪造上报注入页面。"""
     s = str(v or "").strip()[:32]
@@ -699,7 +764,7 @@ def handle_report(srv, payload, cfg=None):
                 dtx = tx
             rx_speed = drx / dt
             tx_speed = dtx / dt
-            pkey = period_start(datetime.fromtimestamp(now), srv.get("reset_day", 1)).strftime("%Y-%m-%d")
+            pkey = period_key(srv, now)
             db_add_monthly(srv["id"], pkey, drx, dtx)
         st["last_ts"] = now
         st["last_rx"] = rx
@@ -714,7 +779,7 @@ def handle_report(srv, payload, cfg=None):
     if vrx is not None and vtx is not None and cfg is not None:
         try:
             if int(srv.get("reset_day", 1) or 1) == 1:
-                pkey_v = period_start(datetime.fromtimestamp(now), 1).strftime("%Y-%m-%d")
+                pkey_v = period_start(period_now(srv, now), 1).strftime("%Y-%m-%d")
                 crx, ctx2 = db_get_monthly(srv["id"], pkey_v)
                 off_rx = max(0, int(vrx) - crx)
                 off_tx = max(0, int(vtx) - ctx2)
@@ -768,9 +833,8 @@ def handle_report(srv, payload, cfg=None):
 
 def throttle_instruction(srv, now):
     """算出当前该给 agent 下发的限速指令。只读配置和月度用量，不改任何东西。"""
-    now_dt = datetime.fromtimestamp(now)
     rd = int(srv.get("reset_day", 1) or 1)
-    pkey = period_start(now_dt, rd).strftime("%Y-%m-%d")
+    pkey = period_key(srv, now)
     mrx, mtx = db_get_monthly(srv["id"], pkey)
     used = monthly_used(srv, pkey, mrx, mtx)
     quota = float(srv.get("quota_gb", 0)) * (1000 ** 3)
@@ -793,7 +857,7 @@ def throttle_instruction(srv, now):
         "cutoff_pct": float(co.get("pct", 95) or 95),
         "limit_enabled": bool(th.get("enabled")),
         "cutoff_enabled": bool(co.get("enabled")),
-        "reset_day": rd, "period": pkey,
+        "reset_day": rd, "period": pkey, "period_tz": period_tz(srv),
     }
 
 
@@ -803,8 +867,9 @@ def server_view(srv, now, idx=0):
     last_ts = st.get("last_ts", 0)
     online = bool(last_ts and now - last_ts <= 150)
     now_dt = datetime.fromtimestamp(now)
-    ps = period_start(now_dt, srv.get("reset_day", 1))
-    nr = next_reset(now_dt, srv.get("reset_day", 1))
+    p_now = period_now(srv, now)
+    ps = period_start(p_now, srv.get("reset_day", 1))
+    nr = next_reset(p_now, srv.get("reset_day", 1))
     mrx, mtx = db_get_monthly(srv["id"], ps.strftime("%Y-%m-%d"))
     mode = srv.get("net_mode", "tx")
     used = monthly_used(srv, ps.strftime("%Y-%m-%d"), mrx, mtx)
@@ -850,7 +915,8 @@ def server_view(srv, now, idx=0):
             "pct": (used / quota * 100) if quota > 0 else 0.0,
             "mode": mode,
             "reset_day": srv.get("reset_day", 1),
-            "days_left": max(0, (nr - now_dt).days),
+            "days_left": max(0, (nr - p_now).days),
+            "period_tz": period_tz(srv),
         },
         "sla_pct": round(sla_pct, 2),
         "sla_blocks": sla_blocks,
@@ -1214,7 +1280,7 @@ function render(servers) {
       '<div class="net"><span>↓ <b>' + fmtSpeed(s.rx_speed) + '</b></span><span>↑ <b>' + fmtSpeed(s.tx_speed) + '</b></span>' +
       (s.ip ? '<span>IP <b>' + esc(s.ip) + '</b></span>' : "") +
       '<span style="margin-left:auto">Load <b>' + Number(s.load1).toFixed(2) + '</b> · TCP <b>' + s.tcp + '</b></span></div>' +
-      '<div class="month"><span>月流量（' + modeName + '）</span><span><b' + (s.monthly.pct >= 80 ? ' style=\"color:#dd3a2e\"' : '') + '>' + fmtBytes(s.monthly.used) + ' / ' + fmtBytes(s.monthly.quota) + ' (' + s.monthly.pct.toFixed(1) + '%)</b> · ' + s.monthly.days_left + ' 天后重置</span></div>' +
+      '<div class="month"><span>月流量（' + modeName + '）</span><span><b' + (s.monthly.pct >= 80 ? ' style=\"color:#dd3a2e\"' : '') + '>' + fmtBytes(s.monthly.used) + ' / ' + fmtBytes(s.monthly.quota) + ' (' + s.monthly.pct.toFixed(1) + '%)</b> · ' + s.monthly.days_left + ' 天后重置' + (s.monthly.period_tz === 'utc' ? '（UTC）' : '') + '</span></div>' +
       throttleBar(s) +
       (pills ? '<div class="pings"><span class="lab">延迟</span>' + pills + '</div>' : "") +
       (hasLoss ? '<div class="lossrow"><span class="lab">丢包</span>' + lossRow + '</div>' : "") +
@@ -2225,8 +2291,8 @@ class Handler(BaseHTTPRequestHandler):
             if srv is None:
                 return self._send_json({"status": "error"}, 400)
             now = int(time.time())
-            nr = next_reset(datetime.fromtimestamp(now), int(srv.get("reset_day", 1) or 1))
-            srv["throttle_cleared_until"] = int(nr.timestamp())
+            nr = next_reset(period_now(srv, now), int(srv.get("reset_day", 1) or 1))
+            srv["throttle_cleared_until"] = next_reset_ts(srv, now)
             try:
                 save_config(self.cfg)
             except Exception:
@@ -2318,6 +2384,7 @@ def add_server(server_id, name, country="", quota_gb="0", net_mode="tx", reset_d
         "id": server_id, "name": name, "token": token,
         "flag": "", "country": cc, "tags": [], "quota_gb": q, "reset_day": rd, "net_mode": mode,
         "expire_date": exp, "last_ip": "",
+        "period_tz": "utc" if _is_oracle_server({"id": server_id, "name": name}) else "local",
     })
     if _new_pwd:
         cfg["dashboard_password"] = _hash_password(_new_pwd)
@@ -2342,6 +2409,8 @@ def list_servers():
         extra = ""
         if (s.get("expire_date") or "").strip():
             extra += " | 到期 " + s["expire_date"]
+        if period_tz(s) == "utc":
+            extra += " | UTC重置"
         print("%s | %s | 上限 %s GB | 计费 %s | 每月%s号重置%s" % (
             s.get("id"), s.get("name"), s.get("quota_gb", 0),
             s.get("net_mode", "tx"), s.get("reset_day", 1), extra))
@@ -2463,8 +2532,8 @@ def unthrottle_cmd(server_id):
         list_servers()
         return
     now = int(time.time())
-    nr = next_reset(datetime.fromtimestamp(now), int(srv.get("reset_day", 1) or 1))
-    srv["throttle_cleared_until"] = int(nr.timestamp())
+    nr = next_reset(period_now(srv, now), int(srv.get("reset_day", 1) or 1))
+    srv["throttle_cleared_until"] = next_reset_ts(srv, now)
     save_config(cfg)
     print("已解除：%s 的限速/断流到 %s 号重置前不再执行" % (server_id, nr.strftime("%m-%d")))
 
@@ -2737,7 +2806,7 @@ def set_offset(server_id, gb_str):
     cfg = load_config()
     for s in cfg.get("servers", []):
         if s.get("id") == server_id:
-            ps = period_start(datetime.fromtimestamp(time.time()), s.get("reset_day", 1))
+            ps = period_start(period_now(s), s.get("reset_day", 1))
             s["used_offset"] = int(round(gb * (1000 ** 3)))
             s["used_offset_period"] = ps.strftime("%Y-%m-%d")
             save_config(cfg)
@@ -2762,6 +2831,23 @@ def set_reset(server_id, day_str):
             s["reset_day"] = day
             save_config(cfg)
             print("已设置：%s 的流量每月 %d 号重置（和服务商周期对齐后，再用菜单 7 把已用流量补成控制台的数）" % (server_id, day))
+            return
+    print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+    list_servers()
+
+
+def set_period_tz(server_id, tz):
+    tz = (tz or "").strip().lower()
+    if tz not in ("utc", "local"):
+        print("时区不对，只能填 utc（按 UTC 零点重置，如 Oracle）或 local（面板主机本地时间）")
+        return
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            s["period_tz"] = tz
+            save_config(cfg)
+            print("已设置：%s 的流量重置周期按 %s 计算（只改了这一台）" % (
+                server_id, "UTC" if tz == "utc" else "面板主机本地时间"))
             return
     print("找不到 id 为 %s 的服务器，现在有：" % server_id)
     list_servers()
@@ -2921,6 +3007,9 @@ def main():
     if len(sys.argv) >= 4 and sys.argv[1] == "set-reset":
         set_reset(sys.argv[2], sys.argv[3])
         return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-period-tz":
+        set_period_tz(sys.argv[2], sys.argv[3])
+        return
     if len(sys.argv) >= 2 and sys.argv[1] == "pair-list":
         pair_list()
         return
@@ -2933,6 +3022,10 @@ def main():
     cfg = load_config()
     try:
         _migrate_password(cfg)
+    except Exception:
+        pass
+    try:
+        _migrate_period_tz(cfg)
     except Exception:
         pass
     history_prune()
