@@ -4588,12 +4588,24 @@ esac
 done
 }
 
+pick_server_alive() {
+cd "$DEST_PANEL" || return
+python3 panel.py list | awk -F'|' '{printf "\033[1;33m  %d) %s（%s）\033[0m\n", NR, $1, $2}' > /dev/tty
+echo "${C_MENU}  0) 返回${C_RST}" > /dev/tty
+local n=""
+ask "输入序号：" n
+case "$n" in
+*[!0-9]*|""|"0") return;;
+esac
+python3 panel.py list | sed -n "${n}p" | cut -d'|' -f1 | sed 's/^ *//; s/ *$//'
+}
+
 do_alive() {
 need_root
 cd "$DEST_PANEL" || return
 echo "${C_MENU}现在面板里的服务器：${C_RST}"
 local sid=""
-sid=$(pick_server)
+sid=$(pick_server_alive)
 test -z "$sid" && return
 while true; do
 echo "${C_MENU}存活天数设置（$sid）：${C_RST}"
@@ -4604,7 +4616,21 @@ echo "${C_MENU}  0) 返回${C_RST}"
 local c=""
 ask "输入数字：" c
 case "$c" in
-1) python3 panel.py set-alive "$sid" toggle;;
+1)
+local cur="关"
+python3 panel.py alive-status "$sid" | grep -q "显示开关：开" && cur="开"
+echo "${C_MENU}存活天数显示（当前：$cur）：${C_RST}"
+echo "${C_MENU}  1) 开启显示${C_RST}"
+echo "${C_MENU}  2) 关闭显示${C_RST}"
+echo "${C_MENU}  0) 返回${C_RST}"
+local v=""
+ask "输入数字：" v
+case "$v" in
+1) if test "$cur" = "开"; then echo "已经是开启状态，不用改"; else python3 panel.py set-alive "$sid" on; fi;;
+2) if test "$cur" = "关"; then echo "已经是关闭状态，不用改"; else python3 panel.py set-alive "$sid" off; fi;;
+*) ;;
+esac
+;;
 2)
 local d=""
 ask "开通日期（格式 2026-10-02，回车跳过，输 clear 清除恢复自动识别）：" d
@@ -4931,7 +4957,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261216）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261216.1）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
