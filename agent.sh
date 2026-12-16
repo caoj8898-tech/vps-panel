@@ -204,6 +204,32 @@ virt_name() {
   printf ''
 }
 
+created_date() {
+  # 开通日期自动识别：cloud-init 首次开机生成的 SSH 主机密钥、实例目录、
+  # machine-id 的时间≈实例创建；根文件系统创建时间可能是镜像制作日，只作
+  # 最后兜底。日期不合理（未来/2010 年前）或识别不了就留空，面板不显示，
+  # 绝不瞎猜；识别不准可在面板设置里手动填开通日期覆盖。
+  local root now cand m d
+  root="${VPS_AGENT_ROOT:-}"
+  now=$(date +%s 2>/dev/null) || return
+  for cand in "$root/etc/ssh/ssh_host_ed25519_key" "$root/etc/ssh/ssh_host_rsa_key" \
+              "$root"/var/lib/cloud/instances/* "$root/etc/machine-id"; do
+    [ -e "$cand" ] || continue
+    m=$(stat -c %Y "$cand" 2>/dev/null) || continue
+    case "$m" in ''|*[!0-9]*) continue;; esac
+    if [ "$m" -ge 1262304000 ] && [ "$m" -le "$now" ]; then
+      d=$(date -u -d "@$m" +%Y-%m-%d 2>/dev/null) || d=$(date -u -r "$m" +%Y-%m-%d 2>/dev/null)
+      if [ -n "$d" ]; then printf '%s' "$d"; return; fi
+    fi
+  done
+  d=$(stat -c %w "$root/" 2>/dev/null | cut -d' ' -f1)
+  case "$d" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9])
+      m=$(date -u -d "$d" +%s 2>/dev/null) || return
+      if [ "$m" -ge 1262304000 ] && [ "$m" -le "$now" ]; then printf '%s' "$d"; fi;;
+  esac
+}
+
 cpu_pct() {
   local a b ida idb ta tb
   a=$(head -1 /proc/stat)
@@ -544,8 +570,8 @@ collect_and_send() {
   twant=$(throttle_state_get want)
   if [ "$tstate" = "none" ] && { [ "$twant" = "limit" ] || [ "$twant" = "cutoff" ]; } && test -f "$THROTTLE_HOLD"; then tstate="held"; fi
   local json
-  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","os":"%s","arch":"%s","virt":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s"}' \
-    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$osname" "$(json_escape "$ARCH_NAME")" "$(json_escape "$VIRT_NAME")" "$vrx" "$vtx" "$tstate" "$AGENT_SHA")
+  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","os":"%s","arch":"%s","virt":"%s","created":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s"}' \
+    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$osname" "$(json_escape "$ARCH_NAME")" "$(json_escape "$VIRT_NAME")" "$(json_escape "$CREATED_DATE")" "$vrx" "$vtx" "$tstate" "$AGENT_SHA")
 
   local resp rc
   local hdrf
@@ -611,6 +637,7 @@ if ! curl -fsSL -m 30 -K "$hdrf" -o "$tmp" "$url" 2>/dev/null; then
 
 ARCH_NAME=$(arch_name)
 VIRT_NAME=$(virt_name)
+CREATED_DATE=$(created_date)
 
 if [ "${1:-}" = "version" ]; then
   echo "agent SHA-256：${AGENT_SHA:-（算不出来）}"

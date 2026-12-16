@@ -81,6 +81,13 @@ while ($true) {
             default { if ($env:PROCESSOR_ARCHITECTURE) { $archName = $env:PROCESSOR_ARCHITECTURE.ToLower() } }
         }
 
+        $createdDate = ""
+        try {
+            if ($cv -and $cv.InstallDate) {
+                $createdDate = [DateTimeOffset]::FromUnixTimeSeconds([long]$cv.InstallDate).UtcDateTime.ToString("yyyy-MM-dd")
+            }
+        } catch { $createdDate = "" }
+
         $body = @{
             cpu_model  = $cpuName.Trim()
             cores      = $cores
@@ -97,6 +104,7 @@ while ($true) {
             pings      = $pingArr
             os         = $osName
             arch       = $archName
+            created    = $createdDate
         } | ConvertTo-Json -Depth 5 -Compress
 
         $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)

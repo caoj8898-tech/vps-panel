@@ -128,6 +128,28 @@ def _migrate_period_tz(cfg):
         pass
 
 
+def _migrate_show_alive(cfg):
+    """一次性迁移（20261216）：存活天数只给甲骨文服务器显示——流量重置周期为
+    UTC 的那台（即 Oracle）自动打开 show_alive，其他服务器保持关闭；
+    并按用户确认的存活天数预填开通日期 2026-10-02（2026-12-16 存活 76 天），
+    只在 created_manual 为空时填，之后用户在设置里改/清空都以用户的为准。
+    已显式设置过 show_alive 的不覆盖；标记写入 config 后不再重复执行，
+    用户之后在设置里关掉也不会被重新打开。"""
+    if cfg.get("show_alive_migrated_20261216"):
+        return
+    for srv in cfg.get("servers", []) or []:
+        if period_tz(srv) == "utc":
+            if "show_alive" not in srv:
+                srv["show_alive"] = True
+            if not (srv.get("created_manual") or "").strip():
+                srv["created_manual"] = "2026-10-02"
+    cfg["show_alive_migrated_20261216"] = True
+    try:
+        save_config(cfg)
+    except Exception:
+        pass
+
+
 _CFG_MTIME = {"t": None}
 _CFG_LOCK = threading.Lock()
 
@@ -736,6 +758,39 @@ def next_reset_ts(srv, ts=None):
     return int(nr.timestamp())
 
 
+def beijing_today():
+    """北京时间（UTC+8）今天的日期，存活天数按北京时间的日历日算。"""
+    return datetime.now(timezone(timedelta(hours=8))).date()
+
+
+def clean_created(v):
+    """开通日期清洗：只放行严格的 YYYY-MM-DD 且在合理范围内
+    （2010-01-01 到北京时间今天），防伪造上报/手填错日期。"""
+    s = str(v or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return ""
+    try:
+        d = datetime.strptime(s, "%Y-%m-%d").date()
+    except ValueError:
+        return ""
+    if d.year < 2010 or d > beijing_today():
+        return ""
+    return s
+
+
+def alive_days(srv):
+    """存活天数：开通日算第 1 天，每天加一。只对 show_alive 打开的服务器算
+    （默认只有甲骨文那台）；手动填的开通日期优先于 Agent 自动识别的；
+    没打开或日期未知返回 None，卡片不显示。"""
+    if not (srv or {}).get("show_alive"):
+        return None
+    s = clean_created(srv.get("created_manual")) or clean_created(srv.get("created"))
+    if not s:
+        return None
+    d = datetime.strptime(s, "%Y-%m-%d").date()
+    return max(1, (beijing_today() - d).days + 1)
+
+
 def clean_sysinfo(v):
     """架构/虚拟化字符串清洗：只放行短小的白名单字符集，防伪造上报注入页面。"""
     s = str(v or "").strip()[:32]
@@ -805,6 +860,10 @@ def handle_report(srv, payload, cfg=None):
         if val and cfg is not None and val != (srv.get(key) or ""):
             srv[key] = val
             sysinfo_changed = True
+    created_val = clean_created(payload.get("created"))
+    if created_val and cfg is not None and created_val != (srv.get("created") or ""):
+        srv["created"] = created_val
+        sysinfo_changed = True
     if sysinfo_changed:
         try:
             save_config(cfg)
@@ -923,6 +982,10 @@ def server_view(srv, now, idx=0):
         "ip": p.get("ip", "") or srv.get("last_ip", ""),
         "expire_date": exp,
         "expire_days": exp_days,
+        "show_alive": bool(srv.get("show_alive")),
+        "created": clean_created(srv.get("created")),
+        "created_manual": clean_created(srv.get("created_manual")),
+        "alive_days": alive_days(srv),
         "throttle": throttle_instruction(srv, now),
         "throttle_applied": p.get("throttle_state", ""),
         "agent_sha": p.get("agent_sha", ""),
@@ -1027,6 +1090,27 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .throttlebar .info { flex: 1; }
   .unthrottle { flex: none; border: 0; border-radius: 8px; background: #dc2626; color: #fff; font-size: 13px; padding: 6px 12px; cursor: pointer; }
   .cmpbtn { float: right; font-size: 13px; color: #fff; background: #2563eb; border: 1px solid #2563eb; border-radius: 999px; padding: 4px 14px; cursor: pointer; margin-right: 8px; }
+  .setbtn { float: right; font-size: 13px; color: #3a7cc0; background: #fff; border: 1px solid #c9d8e6; border-radius: 999px; padding: 4px 14px; cursor: pointer; margin-right: 8px; }
+  .setmask { position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 60; }
+  .setsheet { position: absolute; left: 0; right: 0; bottom: 0; max-width: 560px; margin: 0 auto; background: #f2f2f7; border-radius: 16px 16px 0 0; padding: 8px 16px calc(18px + env(safe-area-inset-bottom)); max-height: 82vh; overflow-y: auto; }
+  .sethandle { width: 36px; height: 5px; border-radius: 99px; background: #c7c7cc; margin: 2px auto 10px; }
+  .settitle { font-size: 16px; font-weight: 700; color: #1c1c1e; display: flex; align-items: center; }
+  .setclose { margin-left: auto; border: 0; background: none; color: #007aff; font-size: 15px; cursor: pointer; padding: 4px 2px; }
+  .setnote { font-size: 12.5px; color: #8a97a5; line-height: 1.6; margin: 6px 0 12px; }
+  .setrow { display: flex; align-items: center; gap: 12px; background: #fff; border-radius: 12px 12px 0 0; padding: 12px 14px; }
+  .setrow.date { border-radius: 0 0 12px 12px; border-top: 1px solid #eef1f4; margin-bottom: 12px; }
+  .setmain { flex: 1; min-width: 0; }
+  .setname { font-size: 15px; font-weight: 600; color: #1c1c1e; }
+  .setsub { font-size: 13px; color: #54687c; margin-top: 2px; }
+  .setsub2 { font-size: 14px; color: #1c1c1e; }
+  .setauto { font-size: 12px; color: #8a97a5; margin-top: 2px; }
+  .setdate { font-size: 14px; color: #1c1c1e; background: #f2f2f7; border: 0; border-radius: 8px; padding: 6px 8px; }
+  .uiswitch { position: relative; flex: none; width: 51px; height: 31px; display: inline-block; }
+  .uiswitch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
+  .uiswitch span { position: absolute; inset: 0; border-radius: 999px; background: #e9e9ea; transition: background .2s; pointer-events: none; }
+  .uiswitch span::after { content: ""; position: absolute; top: 2px; left: 2px; width: 27px; height: 27px; border-radius: 50%; background: #fff; box-shadow: 0 2px 5px rgba(0,0,0,.25); transition: transform .2s; }
+  .uiswitch input:checked + span { background: #30d158; }
+  .uiswitch input:checked + span::after { transform: translateX(20px); }
   .view { display: none; }
   .view.on { display: block; }
   /* 电脑版详情/对比页居中限宽，版块不再贴满全屏；首页不限宽，手机宽度下不生效 */
@@ -1080,6 +1164,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .ranktag { font-size: 11px; border-radius: 5px; padding: 1px 6px; font-weight: 600; white-space: nowrap; }
   @media (max-width: 520px) {
     body { padding: 12px; }
+    /* 手机头部放了设置/全部对比/排序三个按钮，更新时间放不下会换行，手机上隐藏（电脑版保留） */
+    #clock { display: none; }
     .chartcard { padding: 12px 12px 8px; }
     .ranktable th { padding: 6px 2px; white-space: normal; }
     .ranktable th:first-child { width: 40%; }
@@ -1143,6 +1229,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .dot.off { background: #48484a; }
     body.editing .card.dragging { box-shadow: 0 10px 24px rgba(0,0,0,.6); }
     .cmpbtn { background: #0a84ff; border-color: #0a84ff; }
+    .setbtn { color: #5ac8fa; background: #1c1c1e; border-color: #38383a; }
+    .setsheet { background: #1c1c1e; }
+    .sethandle { background: #48484a; }
+    .settitle { color: #fff; }
+    .setclose { color: #0a84ff; }
+    .setnote { color: #8e8e93; }
+    .setrow { background: #2c2c2e; }
+    .setrow.date { border-top-color: #38383a; }
+    .setname { color: #fff; }
+    .setsub { color: #aeaeb2; }
+    .setsub2 { color: #e5e5ea; }
+    .setauto { color: #8e8e93; }
+    .setdate { color: #fff; background: #3a3a3c; color-scheme: dark; }
+    .uiswitch span { background: #39393d; }
     .backbtn { color: #5ac8fa; }
     .viewtitle { color: #fff; }
     .seg { background: #2c2c2e; }
@@ -1170,12 +1270,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 <div id="viewHome" class="view on">
-<h1><button class="sortbtn" id="sortBtn" type="button">排序</button><button class="cmpbtn" id="cmpBtn" type="button">全部对比</button>__SITE_TITLE__<small id="clock"></small></h1>
+<h1><button class="sortbtn" id="sortBtn" type="button">排序</button><button class="cmpbtn" id="cmpBtn" type="button">全部对比</button><button class="setbtn" id="setBtn" type="button">设置</button>__SITE_TITLE__<small id="clock"></small></h1>
 <div class="pairbar" id="pairbar"></div>
 <div class="sortbar" id="sortbar">拖动卡片调整顺序，松手自动保存，点右上角“完成”退出</div>
 <div class="summary" id="summary"></div>
 <div class="grid" id="grid"></div>
 <div class="events"><h2>最近事件</h2><div id="events"><div class="ev">暂无事件</div></div></div>
+</div>
+<div id="setMask" class="setmask" style="display:none">
+  <div class="setsheet">
+    <div class="sethandle"></div>
+    <div class="settitle">存活天数设置<button class="setclose" id="setClose" type="button">完成</button></div>
+    <div class="setnote">打开开关的服务器，卡片上会显示从开通日算起的存活天数（开通日算第 1 天）。开通日期留空时用 Agent 自动识别的日期；填了就以填的为准，清空恢复自动。改动立即保存。</div>
+    <div id="setList"></div>
+  </div>
 </div>
 <div id="viewDetail" class="view"></div>
 <div id="viewCompare" class="view"></div>
@@ -1262,6 +1370,7 @@ function render(servers) {
     else if (s.expire_days < 0) expTag = '<span class="tag bad">已过期 ' + (-s.expire_days) + ' 天</span>';
     else if (s.expire_days <= 7) expTag = '<span class="tag warn">剩 ' + s.expire_days + ' 天到期</span>';
     else expTag = '<span class="tag">剩 ' + s.expire_days + ' 天到期</span>';
+    const aliveTag = s.alive_days ? '<span class="tag">存活 ' + s.alive_days + ' 天</span>' : "";
     const flagHtml = s.flag ? s.flag : (s.country && /^[a-z]{2}$/.test(s.country) ? "<img class=flagimg src=https://flagcdn.com/w80/" + s.country + ".png alt=" + s.country.toUpperCase() + ">" : "🖥️");
     const av = [s.arch, s.virt].filter(Boolean).join(" · ");
     const avHtml = av ? '<span class="archvirt"' + (s.os ? "" : ' style="margin-left:0"') + '>' + esc(av) + '</span>' : "";
@@ -1269,7 +1378,7 @@ function render(servers) {
       '<div class="head"><span class="flag">' + flagHtml + '</span><span class="dot' + (s.online ? "" : " off") + '"></span>' +
       '<span class="name">' + esc(s.name) + '</span><span class="uptime">⏱ ' + fmtUptime(s.uptime_sec) + '</span><span class="grip">⋮⋮</span></div>' +
       ((s.os || av) ? '<div class="osline"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><rect x=\"5\" y=\"4\" width=\"14\" height=\"11\" rx=\"1.5\" fill=\"#333e4d\"/><rect x=\"6.8\" y=\"5.8\" width=\"10.4\" height=\"7.4\" fill=\"#a8c8e8\"/><rect x=\"3\" y=\"16.5\" width=\"18\" height=\"2.6\" rx=\"1.3\" fill=\"#7a8794\"/><rect x=\"10.4\" y=\"17.1\" width=\"3.2\" height=\"1.4\" rx=\"0.7\" fill=\"#5b6672\"/></svg>' + esc(s.os) + avHtml + '</div>' : "") +
-      ((tags || expTag) ? '<div class="tags">' + tags + expTag + '</div>' : "") +
+      ((tags || expTag || aliveTag) ? '<div class="tags">' + tags + expTag + aliveTag + '</div>' : "") +
       '<div class="row"><div class="lab"><span><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><g fill=\"#cea83c\"><rect x=\"5.9\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"5.9\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"0\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/></g><rect x=\"3.8\" y=\"3.8\" width=\"16.4\" height=\"16.4\" rx=\"2\" fill=\"#333e4d\"/><rect x=\"5.4\" y=\"5.4\" width=\"13.2\" height=\"1.8\" fill=\"#606f84\"/><rect x=\"7.8\" y=\"7.8\" width=\"8.4\" height=\"8.4\" fill=\"#70829a\"/><rect x=\"10\" y=\"10\" width=\"4\" height=\"4\" fill=\"#26313f\"/></svg>CPU (' + s.cores + 'C) ' + (esc(s.cpu_model || "")) + '</span><b>' + Number(s.cpu_pct).toFixed(1) + '%</b></div>' +
       '<div class="bar"><i class="' + barClass(s.cpu_pct) + '" style="width:' + Math.min(100, s.cpu_pct) + '%"></i></div></div>' +
       '<div class="row"><div class="lab"><span><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 15\" style=\"vertical-align:-2px;margin-right:4px\"><rect x=\"0\" y=\"0\" width=\"24\" height=\"11\" rx=\"1.5\" fill=\"#228b4c\"/><rect x=\"1.5\" y=\"1.5\" width=\"21\" height=\"1.6\" fill=\"#40aa64\"/><g fill=\"#212b37\"><rect x=\"2.2\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/><rect x=\"9.3\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/><rect x=\"16.4\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/></g><g fill=\"#4a5868\"><rect x=\"2.2\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/><rect x=\"9.3\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/><rect x=\"16.4\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/></g><g fill=\"#e3b341\"><rect x=\"2.1\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"6.7\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"15.9\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"20.4\" y=\"11\" width=\"2.2\" height=\"3.6\"/></g></svg>内存 ' + fmtBytes(s.mem_used) + '/' + fmtBytes(s.mem_total) + '</span><b>' + memPct.toFixed(1) + '%</b></div>' +
@@ -1322,6 +1431,34 @@ function setEdit(on) {
   if (!on) tick();
 }
 document.getElementById("sortBtn").addEventListener("click", function () { setEdit(!editMode); });
+var setMask = document.getElementById("setMask");
+function renderSettings() {
+  document.getElementById("setList").innerHTML = (lastServers || []).map(function (s) {
+    var auto = s.created ? "自动识别：" + s.created : "自动识别：暂未识别到（等 Agent 更新上报）";
+    return '<div class="setrow"><div class="setmain"><div class="setname">' + esc(s.name) + '</div>' +
+      '<div class="setsub">显示存活天数</div></div>' +
+      '<label class="uiswitch"><input type="checkbox" data-alive="' + esc(s.id) + '"' + (s.show_alive ? " checked" : "") + '><span></span></label></div>' +
+      '<div class="setrow date"><div class="setmain"><div class="setsub2">开通日期（手动）</div><div class="setauto">' + esc(auto) + '</div></div>' +
+      '<input type="date" class="setdate" data-created="' + esc(s.id) + '" value="' + esc(s.created_manual || "") + '"></div>';
+  }).join("");
+  document.querySelectorAll("[data-alive], [data-created]").forEach(function (el) {
+    el.addEventListener("change", function () { saveAlive(el.getAttribute("data-alive") || el.getAttribute("data-created")); });
+  });
+}
+function saveAlive(id) {
+  var sw = document.querySelector('[data-alive="' + id + '"]');
+  var dt = document.querySelector('[data-created="' + id + '"]');
+  fetch("/api/alive-settings", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ server_id: id, show_alive: !!(sw && sw.checked), created_manual: (dt && dt.value) || "" }) })
+    .then(function (r) { return r.json(); })
+    .then(function (d) { if (!d || d.status !== "ok") { alert("保存失败：开通日期不合理（不能是未来日期）"); renderSettings(); } })
+    .catch(function () { alert("保存失败：网络错误"); });
+}
+function openSettings() { renderSettings(); setMask.style.display = "block"; }
+function closeSettings() { setMask.style.display = "none"; tick(); }
+document.getElementById("setBtn").addEventListener("click", openSettings);
+document.getElementById("setClose").addEventListener("click", closeSettings);
+setMask.addEventListener("click", function (e) { if (e.target === setMask) closeSettings(); });
 function saveOrder() {
   var ids = Array.prototype.map.call(document.querySelectorAll("#grid .card"), function (c) { return c.getAttribute("data-id"); });
   fetch("/api/order", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ order: ids }) }).catch(function () {});
@@ -2272,6 +2409,34 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return self._send_json({"status": "error"}, 500)
             return self._send_json({"status": "ok"})
+        if path == "/api/alive-settings":
+            if not self._auth_ok():
+                return self._need_auth()
+            if not self._same_origin():
+                return self._send_json({"status": "error"}, 403)
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                server_id = str(payload.get("server_id") or "").strip()
+            except Exception:
+                return self._send_json({"status": "error"}, 400)
+            srv = None
+            for s in self.cfg.get("servers", []):
+                if s.get("id") == server_id:
+                    srv = s
+                    break
+            if srv is None:
+                return self._send_json({"status": "error"}, 400)
+            manual = str(payload.get("created_manual") or "").strip()
+            if manual and not clean_created(manual):
+                return self._send_json({"status": "error"}, 400)
+            srv["show_alive"] = bool(payload.get("show_alive"))
+            srv["created_manual"] = manual
+            try:
+                save_config(self.cfg)
+            except Exception:
+                return self._send_json({"status": "error"}, 500)
+            return self._send_json({"status": "ok", "alive_days": alive_days(srv)})
         if path == "/api/unthrottle":
             if not self._auth_ok():
                 return self._need_auth()
@@ -2385,6 +2550,8 @@ def add_server(server_id, name, country="", quota_gb="0", net_mode="tx", reset_d
         "flag": "", "country": cc, "tags": [], "quota_gb": q, "reset_day": rd, "net_mode": mode,
         "expire_date": exp, "last_ip": "",
         "period_tz": "utc" if _is_oracle_server({"id": server_id, "name": name}) else "local",
+        "show_alive": _is_oracle_server({"id": server_id, "name": name}),
+        "created_manual": "",
     })
     if _new_pwd:
         cfg["dashboard_password"] = _hash_password(_new_pwd)
@@ -3026,6 +3193,10 @@ def main():
         pass
     try:
         _migrate_period_tz(cfg)
+    except Exception:
+        pass
+    try:
+        _migrate_show_alive(cfg)
     except Exception:
         pass
     history_prune()
