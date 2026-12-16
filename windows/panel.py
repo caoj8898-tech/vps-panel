@@ -982,9 +982,6 @@ def server_view(srv, now, idx=0):
         "ip": p.get("ip", "") or srv.get("last_ip", ""),
         "expire_date": exp,
         "expire_days": exp_days,
-        "show_alive": bool(srv.get("show_alive")),
-        "created": clean_created(srv.get("created")),
-        "created_manual": clean_created(srv.get("created_manual")),
         "alive_days": alive_days(srv),
         "throttle": throttle_instruction(srv, now),
         "throttle_applied": p.get("throttle_state", ""),
@@ -1090,27 +1087,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .throttlebar .info { flex: 1; }
   .unthrottle { flex: none; border: 0; border-radius: 8px; background: #dc2626; color: #fff; font-size: 13px; padding: 6px 12px; cursor: pointer; }
   .cmpbtn { float: right; font-size: 13px; color: #fff; background: #2563eb; border: 1px solid #2563eb; border-radius: 999px; padding: 4px 14px; cursor: pointer; margin-right: 8px; }
-  .setbtn { float: right; font-size: 13px; color: #3a7cc0; background: #fff; border: 1px solid #c9d8e6; border-radius: 999px; padding: 4px 14px; cursor: pointer; margin-right: 8px; }
-  .setmask { position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 60; }
-  .setsheet { position: absolute; left: 0; right: 0; bottom: 0; max-width: 560px; margin: 0 auto; background: #f2f2f7; border-radius: 16px 16px 0 0; padding: 8px 16px calc(18px + env(safe-area-inset-bottom)); max-height: 82vh; overflow-y: auto; }
-  .sethandle { width: 36px; height: 5px; border-radius: 99px; background: #c7c7cc; margin: 2px auto 10px; }
-  .settitle { font-size: 16px; font-weight: 700; color: #1c1c1e; display: flex; align-items: center; }
-  .setclose { margin-left: auto; border: 0; background: none; color: #007aff; font-size: 15px; cursor: pointer; padding: 4px 2px; }
-  .setnote { font-size: 12.5px; color: #8a97a5; line-height: 1.6; margin: 6px 0 12px; }
-  .setrow { display: flex; align-items: center; gap: 12px; background: #fff; border-radius: 12px 12px 0 0; padding: 12px 14px; }
-  .setrow.date { border-radius: 0 0 12px 12px; border-top: 1px solid #eef1f4; margin-bottom: 12px; }
-  .setmain { flex: 1; min-width: 0; }
-  .setname { font-size: 15px; font-weight: 600; color: #1c1c1e; }
-  .setsub { font-size: 13px; color: #54687c; margin-top: 2px; }
-  .setsub2 { font-size: 14px; color: #1c1c1e; }
-  .setauto { font-size: 12px; color: #8a97a5; margin-top: 2px; }
-  .setdate { font-size: 14px; color: #1c1c1e; background: #f2f2f7; border: 0; border-radius: 8px; padding: 6px 8px; }
-  .uiswitch { position: relative; flex: none; width: 51px; height: 31px; display: inline-block; }
-  .uiswitch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
-  .uiswitch span { position: absolute; inset: 0; border-radius: 999px; background: #e9e9ea; transition: background .2s; pointer-events: none; }
-  .uiswitch span::after { content: ""; position: absolute; top: 2px; left: 2px; width: 27px; height: 27px; border-radius: 50%; background: #fff; box-shadow: 0 2px 5px rgba(0,0,0,.25); transition: transform .2s; }
-  .uiswitch input:checked + span { background: #30d158; }
-  .uiswitch input:checked + span::after { transform: translateX(20px); }
   .view { display: none; }
   .view.on { display: block; }
   /* 电脑版详情/对比页居中限宽，版块不再贴满全屏；首页不限宽，手机宽度下不生效 */
@@ -1164,8 +1140,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .ranktag { font-size: 11px; border-radius: 5px; padding: 1px 6px; font-weight: 600; white-space: nowrap; }
   @media (max-width: 520px) {
     body { padding: 12px; }
-    /* 手机头部放了设置/全部对比/排序三个按钮，更新时间放不下会换行，手机上隐藏（电脑版保留） */
-    #clock { display: none; }
     .chartcard { padding: 12px 12px 8px; }
     .ranktable th { padding: 6px 2px; white-space: normal; }
     .ranktable th:first-child { width: 40%; }
@@ -1229,20 +1203,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .dot.off { background: #48484a; }
     body.editing .card.dragging { box-shadow: 0 10px 24px rgba(0,0,0,.6); }
     .cmpbtn { background: #0a84ff; border-color: #0a84ff; }
-    .setbtn { color: #5ac8fa; background: #1c1c1e; border-color: #38383a; }
-    .setsheet { background: #1c1c1e; }
-    .sethandle { background: #48484a; }
-    .settitle { color: #fff; }
-    .setclose { color: #0a84ff; }
-    .setnote { color: #8e8e93; }
-    .setrow { background: #2c2c2e; }
-    .setrow.date { border-top-color: #38383a; }
-    .setname { color: #fff; }
-    .setsub { color: #aeaeb2; }
-    .setsub2 { color: #e5e5ea; }
-    .setauto { color: #8e8e93; }
-    .setdate { color: #fff; background: #3a3a3c; color-scheme: dark; }
-    .uiswitch span { background: #39393d; }
     .backbtn { color: #5ac8fa; }
     .viewtitle { color: #fff; }
     .seg { background: #2c2c2e; }
@@ -1270,20 +1230,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 <div id="viewHome" class="view on">
-<h1><button class="sortbtn" id="sortBtn" type="button">排序</button><button class="cmpbtn" id="cmpBtn" type="button">全部对比</button><button class="setbtn" id="setBtn" type="button">设置</button>__SITE_TITLE__<small id="clock"></small></h1>
+<h1><button class="sortbtn" id="sortBtn" type="button">排序</button><button class="cmpbtn" id="cmpBtn" type="button">全部对比</button>__SITE_TITLE__<small id="clock"></small></h1>
 <div class="pairbar" id="pairbar"></div>
 <div class="sortbar" id="sortbar">拖动卡片调整顺序，松手自动保存，点右上角“完成”退出</div>
 <div class="summary" id="summary"></div>
 <div class="grid" id="grid"></div>
 <div class="events"><h2>最近事件</h2><div id="events"><div class="ev">暂无事件</div></div></div>
-</div>
-<div id="setMask" class="setmask" style="display:none">
-  <div class="setsheet">
-    <div class="sethandle"></div>
-    <div class="settitle">存活天数设置<button class="setclose" id="setClose" type="button">完成</button></div>
-    <div class="setnote">打开开关的服务器，卡片上会显示从开通日算起的存活天数（开通日算第 1 天）。开通日期留空时用 Agent 自动识别的日期；填了就以填的为准，清空恢复自动。改动立即保存。</div>
-    <div id="setList"></div>
-  </div>
 </div>
 <div id="viewDetail" class="view"></div>
 <div id="viewCompare" class="view"></div>
@@ -1431,34 +1383,6 @@ function setEdit(on) {
   if (!on) tick();
 }
 document.getElementById("sortBtn").addEventListener("click", function () { setEdit(!editMode); });
-var setMask = document.getElementById("setMask");
-function renderSettings() {
-  document.getElementById("setList").innerHTML = (lastServers || []).map(function (s) {
-    var auto = s.created ? "自动识别：" + s.created : "自动识别：暂未识别到（等 Agent 更新上报）";
-    return '<div class="setrow"><div class="setmain"><div class="setname">' + esc(s.name) + '</div>' +
-      '<div class="setsub">显示存活天数</div></div>' +
-      '<label class="uiswitch"><input type="checkbox" data-alive="' + esc(s.id) + '"' + (s.show_alive ? " checked" : "") + '><span></span></label></div>' +
-      '<div class="setrow date"><div class="setmain"><div class="setsub2">开通日期（手动）</div><div class="setauto">' + esc(auto) + '</div></div>' +
-      '<input type="date" class="setdate" data-created="' + esc(s.id) + '" value="' + esc(s.created_manual || "") + '"></div>';
-  }).join("");
-  document.querySelectorAll("[data-alive], [data-created]").forEach(function (el) {
-    el.addEventListener("change", function () { saveAlive(el.getAttribute("data-alive") || el.getAttribute("data-created")); });
-  });
-}
-function saveAlive(id) {
-  var sw = document.querySelector('[data-alive="' + id + '"]');
-  var dt = document.querySelector('[data-created="' + id + '"]');
-  fetch("/api/alive-settings", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ server_id: id, show_alive: !!(sw && sw.checked), created_manual: (dt && dt.value) || "" }) })
-    .then(function (r) { return r.json(); })
-    .then(function (d) { if (!d || d.status !== "ok") { alert("保存失败：开通日期不合理（不能是未来日期）"); renderSettings(); } })
-    .catch(function () { alert("保存失败：网络错误"); });
-}
-function openSettings() { renderSettings(); setMask.style.display = "block"; }
-function closeSettings() { setMask.style.display = "none"; tick(); }
-document.getElementById("setBtn").addEventListener("click", openSettings);
-document.getElementById("setClose").addEventListener("click", closeSettings);
-setMask.addEventListener("click", function (e) { if (e.target === setMask) closeSettings(); });
 function saveOrder() {
   var ids = Array.prototype.map.call(document.querySelectorAll("#grid .card"), function (c) { return c.getAttribute("data-id"); });
   fetch("/api/order", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ order: ids }) }).catch(function () {});
@@ -2409,34 +2333,6 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return self._send_json({"status": "error"}, 500)
             return self._send_json({"status": "ok"})
-        if path == "/api/alive-settings":
-            if not self._auth_ok():
-                return self._need_auth()
-            if not self._same_origin():
-                return self._send_json({"status": "error"}, 403)
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-                payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                server_id = str(payload.get("server_id") or "").strip()
-            except Exception:
-                return self._send_json({"status": "error"}, 400)
-            srv = None
-            for s in self.cfg.get("servers", []):
-                if s.get("id") == server_id:
-                    srv = s
-                    break
-            if srv is None:
-                return self._send_json({"status": "error"}, 400)
-            manual = str(payload.get("created_manual") or "").strip()
-            if manual and not clean_created(manual):
-                return self._send_json({"status": "error"}, 400)
-            srv["show_alive"] = bool(payload.get("show_alive"))
-            srv["created_manual"] = manual
-            try:
-                save_config(self.cfg)
-            except Exception:
-                return self._send_json({"status": "error"}, 500)
-            return self._send_json({"status": "ok", "alive_days": alive_days(srv)})
         if path == "/api/unthrottle":
             if not self._auth_ok():
                 return self._need_auth()
@@ -2943,6 +2839,56 @@ def set_expire(server_id, date_str):
     list_servers()
 
 
+def alive_status(server_id):
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            days = alive_days(s)
+            print("显示开关：%s" % ("开（卡片显示存活天数）" if s.get("show_alive") else "关（卡片不显示）"))
+            print("自动识别开通日期：%s" % (clean_created(s.get("created")) or "暂未识别到（等 Agent 更新上报）"))
+            print("手动开通日期：%s" % (clean_created(s.get("created_manual")) or "（未填，用自动识别的）"))
+            print("当前存活天数：%s" % (("%d 天" % days) if days else "（不显示）"))
+            return
+    print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+    list_servers()
+
+
+def set_alive(server_id, action):
+    action = (action or "").strip().lower()
+    if action not in ("on", "off", "toggle"):
+        print("用法: set-alive 服务器id on|off|toggle")
+        return
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            s["show_alive"] = (not s.get("show_alive")) if action == "toggle" else (action == "on")
+            save_config(cfg)
+            print("已设置：%s 的存活天数显示为%s（只改了这一台）"
+                  % (server_id, "开" if s["show_alive"] else "关"))
+            alive_status(server_id)
+            return
+    print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+    list_servers()
+
+
+def set_created(server_id, date_str):
+    date_str = (date_str or "").strip()
+    if date_str and date_str != "clear" and not clean_created(date_str):
+        print("日期不对，要像 2026-10-02 这样（年-月-日，不能是未来日期），或用 clear 清除恢复自动识别")
+        return
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            s["created_manual"] = "" if date_str == "clear" else date_str
+            save_config(cfg)
+            print("已设置：%s 的手动开通日期为 %s（只改了这一台）"
+                  % (server_id, s["created_manual"] or "（已清除，恢复自动识别）"))
+            alive_status(server_id)
+            return
+    print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+    list_servers()
+
+
 def set_country(server_id, cc):
     cc = (cc or "").strip().lower()
     if cc == "clear":
@@ -3164,6 +3110,15 @@ def main():
         return
     if len(sys.argv) >= 4 and sys.argv[1] == "set-expire":
         set_expire(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 3 and sys.argv[1] == "alive-status":
+        alive_status(sys.argv[2])
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-alive":
+        set_alive(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-created":
+        set_created(sys.argv[2], sys.argv[3])
         return
     if len(sys.argv) >= 4 and sys.argv[1] == "set-country":
         set_country(sys.argv[2], sys.argv[3])
