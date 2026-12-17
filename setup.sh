@@ -2518,6 +2518,10 @@ def add_server(server_id, name, country="", quota_gb="0", net_mode="tx", reset_d
         "dashboard_password": _new_pwd,
         "servers": [],
     }
+    if any(s.get("id") == server_id for s in cfg.get("servers", [])):
+        print("服务器 ID「%s」已经有档案了，不重复建档（原来的档案和 Token 都没动）。"
+              "要把待绑定的 Agent 绑到这台：回主菜单选 4 服务器管理，再选 4 待绑定的 Agent，选「绑到已有服务器」。" % server_id)
+        return
     token = secrets.token_urlsafe(24)
     cfg.setdefault("servers", []).append({
         "id": server_id, "name": name, "token": token,
@@ -4527,27 +4531,19 @@ local aid=""
 aid=$(printf '%s\n' "$lst" | sed -n "${n}p" | cut -d'|' -f1 | tr -d ' ')
 test -z "$aid" && return
 local how=""
-ask "1) 新建服务器档案并绑定  2) 绑到已有服务器  3) 拒绝（删掉这条）  回车取消：" how
+ask "1) 绑到已有服务器  2) 拒绝（删掉这条）  回车取消：" how
 case "$how" in
 1)
-echo "提醒：如果这台机已用菜单 2 建过档案，在下面 ID 处直接回车返回，改选 2) 绑到已有服务器，否则会出现两条一样的记录"
-local nid="" nm="" gb="" m="" rd="" mode="tx"
-ask "新服务器 ID（英文小写，如 oracle）：" nid
-test -z "$nid" && continue
-ask "显示名称（如 甲骨文）：" nm
-ask "流量上限 GB（回车=0 不设上限）：" gb
-ask "计费方式 1=仅出站 2=双向（回车=1）：" m
-test "$m" = "2" && mode="both"
-ask "每月几号重置（回车=1）：" rd
-python3 panel.py add-server "$nid" "${nm:-$nid}" "" "${gb:-0}" "$mode" "${rd:-1}"
-python3 panel.py pair-approve "$aid" "$nid"
-;;
-2)
+case "$(python3 panel.py list)" in
+*还没有任何服务器*)
+echo "还没有服务器档案，没法绑定。先回主菜单选 2 建档，再回来批准绑定。"
+return;;
+esac
 local sid=""
 sid=$(pick_server)
 test -n "$sid" && python3 panel.py pair-approve "$aid" "$sid"
 ;;
-3) python3 panel.py pair-reject "$aid";;
+2) python3 panel.py pair-reject "$aid";;
 *) ;;
 esac
 done
@@ -4957,7 +4953,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261217）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261217.1）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"

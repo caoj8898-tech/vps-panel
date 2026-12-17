@@ -2440,6 +2440,10 @@ def add_server(server_id, name, country="", quota_gb="0", net_mode="tx", reset_d
         "dashboard_password": _new_pwd,
         "servers": [],
     }
+    if any(s.get("id") == server_id for s in cfg.get("servers", [])):
+        print("服务器 ID「%s」已经有档案了，不重复建档（原来的档案和 Token 都没动）。"
+              "要把待绑定的 Agent 绑到这台：回主菜单选 4 服务器管理，再选 4 待绑定的 Agent，选「绑到已有服务器」。" % server_id)
+        return
     token = secrets.token_urlsafe(24)
     cfg.setdefault("servers", []).append({
         "id": server_id, "name": name, "token": token,
