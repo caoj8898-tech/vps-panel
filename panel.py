@@ -160,9 +160,6 @@ def maybe_reload_config(cfg):
         mt = os.path.getmtime(CONFIG_PATH)
     except OSError:
         return
-    if _CFG_MTIME["t"] is None:
-        _CFG_MTIME["t"] = mt
-        return
     if mt != _CFG_MTIME["t"]:
         with _CFG_LOCK:
             if mt != _CFG_MTIME["t"]:
@@ -2019,7 +2016,10 @@ class Handler(BaseHTTPRequestHandler):
         token = self._session_token(user, expiry)
         self.send_response(302)
         self.send_header("Location", "/")
-        self.send_header("Set-Cookie", "vps_session=%s; Max-Age=%d; Path=/; HttpOnly; Secure; SameSite=Lax" % (token, 90 * 24 * 3600))
+        # Secure 只在 https（隧道转发）时加；http://IP:25800 直连加了浏览器不回传 Cookie，会登录死循环
+        _proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        _secure = "; Secure" if _proto == "https" else ""
+        self.send_header("Set-Cookie", "vps_session=%s; Max-Age=%d; Path=/; HttpOnly%s; SameSite=Lax" % (token, 90 * 24 * 3600, _secure))
         self.end_headers()
 
     def _auth_ok(self):

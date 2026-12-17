@@ -49,13 +49,13 @@ esac
 ask_secret() {
 # ask_secret "提示" 变量名 —— 静默输入（给 Token 这类敏感内容用，不回显）
 local prompt="$1" var="$2" val=""
-if test -e /dev/tty; then
+if test -e /dev/tty && (exec </dev/tty) 2>/dev/null; then
 printf '%s' "$prompt" > /dev/tty
 IFS= read -r -s val < /dev/tty || true
 echo > /dev/tty
 else
 printf '%s' "$prompt"
-read -r val || true
+IFS= read -r val || true
 fi
 printf -v "$var" '%s' "$val"
 }
@@ -237,9 +237,6 @@ def maybe_reload_config(cfg):
     try:
         mt = os.path.getmtime(CONFIG_PATH)
     except OSError:
-        return
-    if _CFG_MTIME["t"] is None:
-        _CFG_MTIME["t"] = mt
         return
     if mt != _CFG_MTIME["t"]:
         with _CFG_LOCK:
@@ -2097,7 +2094,10 @@ class Handler(BaseHTTPRequestHandler):
         token = self._session_token(user, expiry)
         self.send_response(302)
         self.send_header("Location", "/")
-        self.send_header("Set-Cookie", "vps_session=%s; Max-Age=%d; Path=/; HttpOnly; Secure; SameSite=Lax" % (token, 90 * 24 * 3600))
+        # Secure 只在 https（隧道转发）时加；http://IP:25800 直连加了浏览器不回传 Cookie，会登录死循环
+        _proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        _secure = "; Secure" if _proto == "https" else ""
+        self.send_header("Set-Cookie", "vps_session=%s; Max-Age=%d; Path=/; HttpOnly%s; SameSite=Lax" % (token, 90 * 24 * 3600, _secure))
         self.end_headers()
 
     def _auth_ok(self):
@@ -4957,7 +4957,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261216.1）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261217）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
