@@ -286,6 +286,7 @@ def db():
     conn.execute("CREATE TABLE IF NOT EXISTS bindings (agent_id TEXT PRIMARY KEY, server_id TEXT)")
     conn.execute("CREATE TABLE IF NOT EXISTS history (server_id TEXT, ts INTEGER, cpu_pct REAL, mem_pct REAL, disk_pct REAL, rx_speed REAL, tx_speed REAL, ping1 REAL, ping2 REAL, ping3 REAL, loss1 REAL, loss2 REAL, loss3 REAL)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_history ON history(server_id, ts)")
+    conn.execute("CREATE TABLE IF NOT EXISTS online_time (server_id TEXT, period TEXT, sec INTEGER DEFAULT 0, PRIMARY KEY(server_id, period))")
     return conn
 
 
@@ -353,6 +354,23 @@ def db_sla(server_id, now_ts):
     pct = (sum(valid) / len(valid) * 100) if valid else 0.0
     return pct, blocks
 
+
+def db_online_add(server_id, period, sec):
+    if sec <= 0: return
+    conn = db()
+    conn.execute("INSERT INTO online_time(server_id, period, sec) VALUES (?,?,?) ON CONFLICT(server_id, period) DO UPDATE SET sec = sec + excluded.sec", (server_id, period, int(sec)))
+    conn.commit(); conn.close()
+
+def db_online_get(server_id, period):
+    conn = db()
+    row = conn.execute("SELECT sec FROM online_time WHERE server_id=? AND period=?", (server_id, period)).fetchone()
+    conn.close()
+    return int(row[0]) if row else 0
+
+def db_online_set(server_id, period, sec):
+    conn = db()
+    conn.execute("INSERT INTO online_time(server_id, period, sec) VALUES (?,?,?) ON CONFLICT(server_id, period) DO UPDATE SET sec = excluded.sec", (server_id, period, int(sec)))
+    conn.commit(); conn.close()
 
 # ---------- 历史采样（单机详情 / 全部对比） ----------
 # 服务器固定配色：按配置顺序分配，前三台是蓝/橙/绿，任何视图、刷新后都不变
@@ -737,7 +755,7 @@ def check_alerts(cfg):
                 db_add_event(sid, "disk", msg)
         # 到期提醒：剩 7 / 3 / 1 天和已过期各提醒一次（同一到期日）
         exp = (srv.get("expire_date") or "").strip()
-        if exp:
+        if exp and not is_oracle_type(srv):
             try:
                 exp_dt = datetime.strptime(exp, "%Y-%m-%d").date()
                 days_left = (exp_dt - now_dt.date()).days
@@ -853,17 +871,38 @@ def clean_created(v):
     return s
 
 
-def alive_days(srv):
-    """存活天数：开通日算第 1 天，每天加一。只对 show_alive 打开的服务器算
-    （默认只有甲骨文那台）；手动填的开通日期优先于 Agent 自动识别的；
-    没打开或日期未知返回 None，卡片不显示。"""
-    if not (srv or {}).get("show_alive"):
+def server_type(srv):
+    """auto: id/名称含 oracle/甲骨文 -> oracle，其余 vps；可手动覆盖。"""
+    t = str((srv or {}).get("server_type") or "auto").lower()
+    if t in ("oracle", "vps"):
+        return t
+    return "oracle" if _is_oracle_server(srv or {}) else "vps"
+
+def is_oracle_type(srv):
+    return server_type(srv) == "oracle"
+
+def show_days(srv):
+    """未显式拨过开关默认显示；显式关过才隐藏（每台独立）。"""
+    return bool(srv.get("show_alive")) if (srv or {}).get("show_alive_set") else True
+
+def alive_days(srv, at_ts=None):
+    """甲骨文存活天数：开通日算第 1 天；离线冻结在最后上报日。"""
+    if not show_days(srv) or not is_oracle_type(srv):
         return None
     s = clean_created(srv.get("created_manual")) or clean_created(srv.get("created"))
     if not s:
         return None
     d = datetime.strptime(s, "%Y-%m-%d").date()
-    return max(1, (beijing_today() - d).days + 1)
+    today = (datetime.fromtimestamp(at_ts, timezone(timedelta(hours=8))).date()
+             if at_ts else beijing_today())
+    if today < d:
+        return None
+    return max(1, (today - d).days + 1)
+
+def online_seconds(srv, now):
+    if is_oracle_type(srv) or not show_days(srv):
+        return None
+    return db_online_get(srv["id"], period_key(srv, now))
 
 
 def clean_sysinfo(v):
@@ -896,6 +935,10 @@ def handle_report(srv, payload, cfg=None):
             tx_speed = dtx / dt
             pkey = period_key(srv, now)
             db_add_monthly(srv["id"], pkey, drx, dtx)
+            # 在线累计（面板记录）：连续上报加间隔，离线长间隔只加一个上报周期，
+            # 回来接着累计；重启/重装绑回同一档案不归零，重置周期清零。
+            gap = now - st["last_ts"]
+            db_online_add(srv["id"], pkey, gap if 0 < gap <= 180 else 60)
         st["last_ts"] = now
         st["last_rx"] = rx
         st["last_tx"] = tx
@@ -1011,7 +1054,7 @@ def server_view(srv, now, idx=0):
     sla_pct, sla_blocks = db_sla(srv["id"], now) if last_ts else (0.0, [None] * 48)
     exp = (srv.get("expire_date") or "").strip()
     exp_days = None
-    if exp:
+    if exp and not is_oracle_type(srv):
         try:
             exp_days = (datetime.strptime(exp, "%Y-%m-%d").date() - now_dt.date()).days
         except ValueError:
@@ -1057,7 +1100,10 @@ def server_view(srv, now, idx=0):
         "ip": p.get("ip", "") or srv.get("last_ip", ""),
         "expire_date": exp,
         "expire_days": exp_days,
-        "alive_days": alive_days(srv),
+        "server_type": server_type(srv),
+        "alive_days": alive_days(srv, last_ts if (last_ts and not online) else None),
+        "online_sec": online_seconds(srv, now),
+        "online_days": (online_seconds(srv, now) // 86400) if online_seconds(srv, now) is not None else None,
         "throttle": throttle_instruction(srv, now),
         "throttle_applied": p.get("throttle_state", ""),
         "agent_sha": p.get("agent_sha", ""),
@@ -1149,6 +1195,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .sortbtn.done { background: #2563eb; color: #fff; border-color: #2563eb; }
   .sortbar { display: none; background: #dbeafe; color: #1e40af; border-radius: 10px; padding: 8px 13px; font-size: 13px; margin: 0 2px 12px; }
   body.editing .sortbar { display: block; }
+  body.editing .card { touch-action: pinch-zoom; }
   body.editing .card { animation: jiggle .35s ease-in-out infinite; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   body.editing .card.dragging { animation: none; cursor: grabbing; box-shadow: 0 10px 24px rgba(30,50,80,.25); opacity: .96; position: relative; z-index: 5; will-change: transform; }
   body.editing .grip { display: inline-block; }
@@ -1307,7 +1354,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <div id="viewHome" class="view on">
 <h1><button class="sortbtn" id="sortBtn" type="button">排序</button><button class="cmpbtn" id="cmpBtn" type="button">全部对比</button>__SITE_TITLE__<small id="clock"></small></h1>
 <div class="pairbar" id="pairbar"></div>
-<div class="sortbar" id="sortbar">拖动卡片调整顺序，松手自动保存，点右上角“完成”退出</div>
+<div class="sortbar" id="sortbar">长按拖动卡片调整顺序，松手自动保存，单点任意卡片退出 <button id="sortExit" type="button">退出排序</button></div>
 <div class="summary" id="summary"></div>
 <div class="grid" id="grid"></div>
 <div class="events"><h2>最近事件</h2><div id="events"><div class="ev">暂无事件</div></div></div>
@@ -1362,6 +1409,21 @@ function unthrottle(id) {
 function esc(s) {
   return String(s === null || s === undefined ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
+function osIcon(os) {
+    var o = String(os || "").toLowerCase();
+    var st = 'width="16" height="16" viewBox="0 0 24 24" style="vertical-align:-2px;margin-right:4px"';
+    if (o.indexOf("ubuntu") >= 0) return '<svg ' + st + '><circle cx="12" cy="12" r="11" fill="#e95420"/><circle cx="12" cy="12" r="5" fill="none" stroke="#fff" stroke-width="1.7"/><circle cx="16.9" cy="7.1" r="1.25" fill="#fff"/><circle cx="5.2" cy="12" r="1.25" fill="#fff"/><circle cx="15.4" cy="17.9" r="1.25" fill="#fff"/></svg>';
+    if (o.indexOf("debian") >= 0) return '<svg ' + st + '><path fill="#d70a53" d="M12.9 1.6c4.9.8 8.4 4.6 8.9 9.5.4 4.4-1.9 8.3-5.7 10.2-3.5 1.8-7.7 1.2-10.6-1.4C2.6 17.4 1.4 13.5 2.5 9.8c.6-2 1.9-3.7 3.7-4.8-.9 1.5-1.2 3.3-.8 5 .5 2.2 2 4 4.1 4.9 2 .8 4.3.5 6-.8 1.8-1.4 2.6-3.7 2.1-5.9C16.9 5.4 15.2 3.2 12.9 1.6z"/></svg>';
+    if (o.indexOf("centos") >= 0) return '<svg ' + st + '><path fill="#932279" d="M12 2l3.2 5.6L12 12 8.8 7.6z"/><path fill="#e8a33d" d="M22 12l-5.6 3.2L12 12l4.4-3.2z"/><path fill="#4c8c2b" d="M12 22l-3.2-5.6L12 12l3.2 4.4z"/><path fill="#2a6db0" d="M2 12l5.6-3.2L12 12l-4.4 3.2z"/></svg>';
+    if (o.indexOf("alpine") >= 0) return '<svg ' + st + '><path fill="#0d597f" d="M2 19L9.5 6l4 6.5L16 9l6 10z"/><path fill="#fff" d="M9.5 6L7 10.5l2.5-1 2.4 1z"/></svg>';
+    if (o.indexOf("rocky") >= 0) return '<svg ' + st + '><circle cx="12" cy="12" r="9.5" fill="#10b981"/><path fill="#fff" d="M5 16l4.5-6 3 3.6L15 10l4 6z"/></svg>';
+    if (o.indexOf("alma") >= 0) return '<svg ' + st + '><circle cx="12" cy="12" r="9.5" fill="none" stroke="#0f4266" stroke-width="2.4"/><path fill="#e11d48" d="M12 5l5 12h-3.4l-1.6-4-1.6 4H7z"/></svg>';
+    if (o.indexOf("fedora") >= 0) return '<svg ' + st + '><circle cx="12" cy="12" r="9.5" fill="#3c6eb4"/><path fill="#fff" d="M15.5 5.5c-2.6 0-4 1.7-4 4.2v1.6H9v3h2.5v6.2h3.4v-6.2h2.6l.5-3h-3.1V9.9c0-.8.4-1.2 1.3-1.2h1.7V5.6z"/></svg>';
+    if (o.indexOf("arch") >= 0) return '<svg ' + st + '><path fill="#1793d1" d="M12 2l7 18-3.4-1.6L12 10l-3.6 8.4L5 20z"/></svg>';
+    if (o.indexOf("windows") >= 0) return '<svg ' + st + '><path fill="#00adef" d="M3 5.5l8-1.1v7H3zM13 4.1L21 3v8.4h-8zM3 13h8v7l-8-1.1zM13 13h8v8.4l-8-1.1z"/></svg>';
+    if (o.indexOf("oracle") >= 0 || o.indexOf("red hat") >= 0 || o.indexOf("rhel") >= 0) return '<svg ' + st + '><circle cx="12" cy="12" r="9.5" fill="none" stroke="#c74634" stroke-width="2.6"/></svg>';
+    return '<svg ' + st + '><rect x="5" y="4" width="14" height="11" rx="1.5" fill="#333e4d"/><rect x="6.8" y="5.8" width="10.4" height="7.4" fill="#a8c8e8"/><rect x="3" y="16.5" width="18" height="2.6" rx="1.3" fill="#7a8794"/></svg>';
+  }
 function render(servers) {
   lastServers = servers;
   document.getElementById("clock").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN");
@@ -1397,15 +1459,17 @@ function render(servers) {
     else if (s.expire_days < 0) expTag = '<span class="tag bad">已过期 ' + (-s.expire_days) + ' 天</span>';
     else if (s.expire_days <= 7) expTag = '<span class="tag warn">剩 ' + s.expire_days + ' 天到期</span>';
     else expTag = '<span class="tag">剩 ' + s.expire_days + ' 天到期</span>';
-    const aliveTag = s.alive_days ? '<span class="tag">存活 ' + s.alive_days + ' 天</span>' : "";
+    const daysTag = s.server_type === "oracle" ? (s.alive_days ? '<span class="tag">存活 ' + s.alive_days + ' 天</span>' : "") : (s.online_sec !== null && s.online_sec !== undefined ? '<span class="tag">在线 ' + (s.online_days >= 1 ? s.online_days + ' 天' : (s.online_sec >= 3600 ? Math.floor(s.online_sec / 3600) + ' 小时' : Math.max(1, Math.floor(s.online_sec / 60)) + ' 分钟')) + '</span>' : "");
+    const oracleBadge = s.server_type === "oracle" ? '<span title="Oracle" style="display:inline-flex;align-items:center;flex:none;line-height:1"><img src="data:image/png;base64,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" alt="ORACLE" width="34" height="34" style="display:block"></span>' : "";
+    const archBadge = s.server_type === "oracle" ? ((s.arch === "arm64" || s.arch === "aarch64") ? '<span class="tag" style="flex:none">ARM</span>' : ((s.arch === "x86_64" || s.arch === "amd64") ? '<span class="tag" style="flex:none">AMD</span>' : "")) : "";
     const flagHtml = s.flag ? s.flag : (s.country && /^[a-z]{2}$/.test(s.country) ? "<img class=flagimg src=https://flagcdn.com/w80/" + s.country + ".png alt=" + s.country.toUpperCase() + ">" : "🖥️");
     const av = [s.arch, s.virt].filter(Boolean).join(" · ");
     const avHtml = av ? '<span class="archvirt"' + (s.os ? "" : ' style="margin-left:0"') + '>' + esc(av) + '</span>' : "";
     return '<div class="card" data-id="' + s.id + '">' +
       '<div class="head"><span class="flag">' + flagHtml + '</span><span class="dot' + (s.online ? "" : " off") + '"></span>' +
-      '<span class="name">' + esc(s.name) + '</span><span class="uptime">⏱ ' + fmtUptime(s.uptime_sec) + '</span><span class="grip">⋮⋮</span></div>' +
-      ((s.os || av) ? '<div class="osline"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><rect x=\"5\" y=\"4\" width=\"14\" height=\"11\" rx=\"1.5\" fill=\"#333e4d\"/><rect x=\"6.8\" y=\"5.8\" width=\"10.4\" height=\"7.4\" fill=\"#a8c8e8\"/><rect x=\"3\" y=\"16.5\" width=\"18\" height=\"2.6\" rx=\"1.3\" fill=\"#7a8794\"/><rect x=\"10.4\" y=\"17.1\" width=\"3.2\" height=\"1.4\" rx=\"0.7\" fill=\"#5b6672\"/></svg>' + esc(s.os) + avHtml + '</div>' : "") +
-      ((tags || expTag || aliveTag) ? '<div class="tags">' + tags + expTag + aliveTag + '</div>' : "") +
+      '<span class="name">' + esc(s.name) + '</span>' + oracleBadge + archBadge + '<span class="uptime">⏱ ' + fmtUptime(s.uptime_sec) + '</span><span class="grip">⋮⋮</span></div>' +
+      ((s.os || av) ? '<div class="osline">' + osIcon(s.os) + esc(s.os) + avHtml + '</div>' : "") +
+      ((tags || expTag || daysTag) ? '<div class="tags">' + tags + expTag + daysTag + '</div>' : "") +
       '<div class="row"><div class="lab"><span><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><g fill=\"#cea83c\"><rect x=\"5.9\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"5.9\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"0\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/></g><rect x=\"3.8\" y=\"3.8\" width=\"16.4\" height=\"16.4\" rx=\"2\" fill=\"#333e4d\"/><rect x=\"5.4\" y=\"5.4\" width=\"13.2\" height=\"1.8\" fill=\"#606f84\"/><rect x=\"7.8\" y=\"7.8\" width=\"8.4\" height=\"8.4\" fill=\"#70829a\"/><rect x=\"10\" y=\"10\" width=\"4\" height=\"4\" fill=\"#26313f\"/></svg>CPU (' + s.cores + 'C) ' + (esc(s.cpu_model || "")) + '</span><b>' + Number(s.cpu_pct).toFixed(1) + '%</b></div>' +
       '<div class="bar"><i class="' + barClass(s.cpu_pct) + '" style="width:' + Math.min(100, s.cpu_pct) + '%"></i></div></div>' +
       '<div class="row"><div class="lab"><span><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 15\" style=\"vertical-align:-2px;margin-right:4px\"><rect x=\"0\" y=\"0\" width=\"24\" height=\"11\" rx=\"1.5\" fill=\"#228b4c\"/><rect x=\"1.5\" y=\"1.5\" width=\"21\" height=\"1.6\" fill=\"#40aa64\"/><g fill=\"#212b37\"><rect x=\"2.2\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/><rect x=\"9.3\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/><rect x=\"16.4\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/></g><g fill=\"#4a5868\"><rect x=\"2.2\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/><rect x=\"9.3\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/><rect x=\"16.4\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/></g><g fill=\"#e3b341\"><rect x=\"2.1\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"6.7\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"15.9\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"20.4\" y=\"11\" width=\"2.2\" height=\"3.6\"/></g></svg>内存 ' + fmtBytes(s.mem_used) + '/' + fmtBytes(s.mem_total) + '</span><b>' + memPct.toFixed(1) + '%</b></div>' +
@@ -1449,7 +1513,13 @@ function tick() {
 var editMode = false;
 var dragEl = null, dragMoved = false, dragX0 = 0, dragDx = 0, dragY0 = 0, dragDy = 0, ph = null;
 var longTimer = null, pendingCard = null, pendingX = 0, pendingY = 0, pendingPid = null;
+var dragPid = null, dragTapExit = false, activePointers = {}, activePointerCount = 0, suppressCardClickUntil = 0;
+function cancelPendingDrag() { if (longTimer) { clearTimeout(longTimer); longTimer = null; } pendingCard = null; pendingPid = null; }
+function cancelSortGesture() { cancelPendingDrag(); if (dragEl) endDrag(false); }
+function trackPointer(e) { if (!activePointers[e.pointerId]) { activePointers[e.pointerId] = true; activePointerCount++; } if (activePointerCount > 1) cancelSortGesture(); return activePointerCount; }
+function untrackPointer(e) { if (activePointers[e.pointerId]) { delete activePointers[e.pointerId]; activePointerCount--; } }
 function setEdit(on) {
+  if (!on) cancelSortGesture();
   editMode = on;
   document.body.classList.toggle("editing", on);
   var b = document.getElementById("sortBtn");
@@ -1458,12 +1528,14 @@ function setEdit(on) {
   if (!on) tick();
 }
 document.getElementById("sortBtn").addEventListener("click", function () { setEdit(!editMode); });
+document.getElementById("sortExit").addEventListener("click", function () { setEdit(false); });
+document.addEventListener("click", function (e) { if (!editMode) return; if (e.target.closest(".card, button, a")) return; setEdit(false); });
 function saveOrder() {
   var ids = Array.prototype.map.call(document.querySelectorAll("#grid .card"), function (c) { return c.getAttribute("data-id"); });
   fetch("/api/order", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ order: ids }) }).catch(function () {});
 }
 function startDrag(c, x, y, pid) {
-  dragEl = c; dragX0 = x; dragDx = 0; dragY0 = y; dragDy = 0; dragMoved = false;
+  dragEl = c; dragPid = pid; dragX0 = x; dragDx = 0; dragY0 = y; dragDy = 0; dragMoved = false;
   var r = c.getBoundingClientRect();
   var g = gridEl.getBoundingClientRect();
   ph = document.createElement("div");
@@ -1545,23 +1617,26 @@ function movePlaceholder(x, y) {
 }
 var gridEl = document.getElementById("grid");
 gridEl.addEventListener("pointerdown", function (e) {
+  if (trackPointer(e) > 1) return;
   var c = e.target.closest(".card");
   if (!c) return;
   if (!editMode) {
     pendingCard = c; pendingX = e.clientX; pendingY = e.clientY; pendingPid = e.pointerId;
     longTimer = setTimeout(function () {
-      longTimer = null;
+      longTimer = null; dragTapExit = false;
       setEdit(true);
       startDrag(pendingCard, pendingX, pendingY, pendingPid);
     }, 550);
     return;
   }
   e.preventDefault();
+  dragTapExit = true;
   startDrag(c, e.clientX, e.clientY, e.pointerId);
 });
 gridEl.addEventListener("pointermove", function (e) {
-  if (longTimer && (Math.abs(e.clientY - pendingY) > 10 || Math.abs(e.clientX - pendingX) > 10)) { clearTimeout(longTimer); longTimer = null; }
-  if (!dragEl) return;
+  if (activePointerCount > 1) return;
+  if (longTimer && e.pointerId === pendingPid && (Math.abs(e.clientY - pendingY) > 10 || Math.abs(e.clientX - pendingX) > 10)) cancelPendingDrag();
+  if (!dragEl || e.pointerId !== dragPid) return;
   dragDx = e.clientX - dragX0;
   dragDy = e.clientY - dragY0;
   if (Math.abs(dragDx) > 6 || Math.abs(dragDy) > 6) dragMoved = true;
@@ -1579,7 +1654,7 @@ function endDrag(save) {
     c.style.transform = "";
     c.classList.remove("dragging");
     document.body.classList.remove("dragging");
-    dragEl = null; dragMoved = false;
+    dragEl = null; dragPid = null; dragMoved = false;
     return;
   }
   var vis = c.getBoundingClientRect();
@@ -1594,15 +1669,24 @@ function endDrag(save) {
   void c.offsetHeight;
   c.style.transition = "transform .2s ease";
   c.style.transform = "";
-  dragEl = null; dragMoved = false;
+  dragEl = null; dragPid = null; dragMoved = false;
   setTimeout(function () {
     c.style.transition = "";
     c.classList.remove("dragging");
   }, 220);
   if (save && moved) saveOrder();
 }
-gridEl.addEventListener("pointerup", function () { endDrag(true); });
-gridEl.addEventListener("pointercancel", function () { endDrag(false); });
+gridEl.addEventListener("pointerup", function (e) {
+  var tapExit = editMode && dragTapExit && !dragMoved && e.pointerId === dragPid;
+  if (e.pointerId === dragPid) endDrag(true);
+  cancelPendingDrag(); dragTapExit = false;
+  if (tapExit) { suppressCardClickUntil = Date.now() + 400; setEdit(false); }
+});
+gridEl.addEventListener("pointercancel", function (e) { if (e.pointerId === dragPid) endDrag(false); cancelPendingDrag(); });
+document.addEventListener("pointerdown", function (e) { trackPointer(e); }, true);
+document.addEventListener("pointerup", untrackPointer, true);
+document.addEventListener("pointercancel", untrackPointer, true);
+document.addEventListener("gesturestart", function () { cancelSortGesture(); });
 
 /* ---------- 单机详情 / 全部对比 ---------- */
 var curView = "home";
@@ -1970,6 +2054,7 @@ document.addEventListener("touchcancel", function (e) { swipeEnd(e, true); }, { 
 var clickGuard = { x: 0, y: 0 };
 gridEl.addEventListener("pointerdown", function (e) { clickGuard = { x: e.clientX, y: e.clientY }; });
 gridEl.addEventListener("click", function (e) {
+  if (Date.now() < suppressCardClickUntil) { suppressCardClickUntil = 0; return; }
   if (editMode) return;
   if (Math.abs(e.clientX - clickGuard.x) > 10 || Math.abs(e.clientY - clickGuard.y) > 10) return;
   if (e.target.closest("button")) return;
@@ -2528,7 +2613,7 @@ def add_server(server_id, name, country="", quota_gb="0", net_mode="tx", reset_d
         "flag": "", "country": cc, "tags": [], "quota_gb": q, "reset_day": rd, "net_mode": mode,
         "expire_date": exp, "last_ip": "",
         "period_tz": "utc" if _is_oracle_server({"id": server_id, "name": name}) else "local",
-        "show_alive": _is_oracle_server({"id": server_id, "name": name}),
+        "show_alive": True, "show_alive_set": True, "server_type": "auto",
         "created_manual": "",
     })
     if _new_pwd:
@@ -2925,11 +3010,17 @@ def alive_status(server_id):
     cfg = load_config()
     for s in cfg.get("servers", []):
         if s.get("id") == server_id:
-            days = alive_days(s)
-            print("显示开关：%s" % ("开（卡片显示存活天数）" if s.get("show_alive") else "关（卡片不显示）"))
-            print("自动识别开通日期：%s" % (clean_created(s.get("created")) or "暂未识别到（等 Agent 更新上报）"))
-            print("手动开通日期：%s" % (clean_created(s.get("created_manual")) or "（未填，用自动识别的）"))
-            print("当前存活天数：%s" % (("%d 天" % days) if days else "（不显示）"))
+            t = server_type(s)
+            print("服务器类型：%s（设置：%s）" % ("甲骨文" if t == "oracle" else "普通 VPS", s.get("server_type") or "auto"))
+            print("显示开关：%s" % ("开" if show_days(s) else "关"))
+            if t == "oracle":
+                print("自动识别开通日期：%s" % (clean_created(s.get("created")) or "暂未识别到"))
+                print("手动开通日期：%s" % (clean_created(s.get("created_manual")) or "（未填）"))
+                days = alive_days(s)
+                print("当前存活天数：%s" % (("%d 天" % days) if days else "（不显示）"))
+            else:
+                sec = db_online_get(s["id"], period_key(s))
+                print("当前在线天数：%d 天（累计 %d 秒，本周期）" % (sec // 86400, sec))
             return
     print("找不到 id 为 %s 的服务器，现在有：" % server_id)
     list_servers()
@@ -2943,14 +3034,52 @@ def set_alive(server_id, action):
     cfg = load_config()
     for s in cfg.get("servers", []):
         if s.get("id") == server_id:
-            s["show_alive"] = (not s.get("show_alive")) if action == "toggle" else (action == "on")
-            save_config(cfg)
-            print("已设置：%s 的存活天数显示为%s（只改了这一台）"
-                  % (server_id, "开" if s["show_alive"] else "关"))
+            s["show_alive"] = (not show_days(s)) if action == "toggle" else (action == "on")
+            s["show_alive_set"] = True
+            save_config(cfg)  # 开关拨动即保存，不用另点保存
+            print("已设置：%s 的存活/在线天数显示为%s（只改了这一台）" % (server_id, "开" if s["show_alive"] else "关"))
             alive_status(server_id)
             return
-    print("找不到 id 为 %s 的服务器，现在有：" % server_id)
-    list_servers()
+    print("找不到 id 为 %s 的服务器" % server_id)
+
+
+def set_days(server_id, days_str):
+    try:
+        days = int(days_str)
+    except (TypeError, ValueError):
+        print("天数不对，填整数天数（如 18）")
+        return
+    days = max(0, min(36500, days))
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            if is_oracle_type(s):
+                d = beijing_today() - timedelta(days=max(0, days - 1))
+                s["created_manual"] = d.strftime("%Y-%m-%d")
+            else:
+                db_online_set(s["id"], period_key(s), days * 86400)
+            s["show_alive"] = True; s["show_alive_set"] = True
+            save_config(cfg)
+            print("已设置：%s 的%s为 %d 天，之后接着累计" % (server_id, "存活天数" if is_oracle_type(s) else "在线天数", days))
+            alive_status(server_id)
+            return
+    print("找不到 id 为 %s 的服务器" % server_id)
+
+
+def set_type(server_id, t):
+    t = (t or "").strip().lower()
+    if t not in ("auto", "oracle", "vps"):
+        print("用法: set-type 服务器id auto|oracle|vps")
+        return
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            s["server_type"] = t
+            save_config(cfg)
+            print("已设置：%s 类型为 %s" % (server_id, t))
+            alive_status(server_id)
+            return
+    print("找不到 id 为 %s 的服务器" % server_id)
 
 
 def set_created(server_id, date_str):
@@ -3198,6 +3327,12 @@ def main():
         return
     if len(sys.argv) >= 4 and sys.argv[1] == "set-alive":
         set_alive(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-days":
+        set_days(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-type":
+        set_type(sys.argv[2], sys.argv[3])
         return
     if len(sys.argv) >= 4 and sys.argv[1] == "set-created":
         set_created(sys.argv[2], sys.argv[3])
@@ -4604,10 +4739,12 @@ local sid=""
 sid=$(pick_server_alive)
 test -z "$sid" && return
 while true; do
-echo "${C_MENU}存活天数设置（$sid）：${C_RST}"
+echo "${C_MENU}存活/在线天数设置（$sid）：${C_RST}"
 python3 panel.py alive-status "$sid"
 echo "${C_MENU}  1) 开启/关闭显示${C_RST}"
-echo "${C_MENU}  2) 设置开通日期（手动）${C_RST}"
+echo "${C_MENU}  2) 设置开通日期（手动，甲骨文）${C_RST}"
+echo "${C_MENU}  3) 手动修改存活/在线天数${C_RST}"
+echo "${C_MENU}  4) 服务器类型（自动/甲骨文/普通VPS）${C_RST}"
 echo "${C_MENU}  0) 返回${C_RST}"
 local c=""
 ask "输入数字：" c
@@ -4631,6 +4768,16 @@ esac
 local d=""
 ask "开通日期（格式 2026-10-02，回车跳过，输 clear 清除恢复自动识别）：" d
 test -n "$d" && python3 panel.py set-created "$sid" "$d"
+;;
+3)
+local d=""
+ask "天数（整数，改完接着累计）：" d
+test -n "$d" && python3 panel.py set-days "$sid" "$d"
+;;
+4)
+local d=""
+ask "类型 auto/oracle/vps：" d
+test -n "$d" && python3 panel.py set-type "$sid" "$d"
 ;;
 *) return;;
 esac
@@ -4953,7 +5100,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261217.1）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261220）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
