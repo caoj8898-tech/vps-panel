@@ -1302,6 +1302,241 @@ def throttle_instruction(srv, now):
     }
 
 
+# ---------- 服务商 / 地区自动识别（同步 CF 版 v20261221.10） ----------
+# 按服务器出口 IP 自动查服务商 + 地区（中英双显，叠两行药丸），结果缓存进
+# 档案 ip_geo：IP 首次出现/变化时查一次，成功月刷新，失败 60 秒后下次打开
+# 面板强制重查（不被失败缓存挡住），部分结果每小时重试。手动填的优先，
+# 清空恢复自动。查不到不显示、不猜；裸 AS 号永不显示。
+_CITY_ZH = {
+    "san jose": "圣何塞", "phoenix": "凤凰城", "los angeles": "洛杉矶",
+    "san francisco": "旧金山", "seattle": "西雅图", "dallas": "达拉斯",
+    "chicago": "芝加哥", "new york": "纽约", "ashburn": "阿什本",
+    "atlanta": "亚特兰大", "denver": "丹佛", "houston": "休斯敦",
+    "las vegas": "拉斯维加斯", "miami": "迈阿密", "portland": "波特兰",
+    "salt lake city": "盐湖城", "kansas city": "堪萨斯城", "fremont": "弗里蒙特",
+    "santa clara": "圣克拉拉", "sunnyvale": "森尼韦尔", "mountain view": "山景城",
+    "palo alto": "帕洛阿尔托", "oakland": "奥克兰", "sacramento": "萨克拉门托",
+    "san diego": "圣迭戈", "irvine": "尔湾", "tustin": "塔斯廷",
+    "tokyo": "东京", "osaka": "大阪", "seoul": "首尔", "singapore": "新加坡",
+    "hong kong": "香港", "taipei": "台北", "sydney": "悉尼", "melbourne": "墨尔本",
+    "london": "伦敦", "frankfurt": "法兰克福", "amsterdam": "阿姆斯特丹",
+    "paris": "巴黎", "zurich": "苏黎世", "stockholm": "斯德哥尔摩",
+    "toronto": "多伦多", "montreal": "蒙特利尔", "vancouver": "温哥华",
+    "mumbai": "孟买", "delhi": "德里", "bangalore": "班加罗尔",
+    "sao paulo": "圣保罗", "johannesburg": "约翰内斯堡", "dubai": "迪拜",
+    "milan": "米兰", "madrid": "马德里", "warsaw": "华沙", "vienna": "维也纳",
+    "prague": "布拉格", "helsinki": "赫尔辛基", "oslo": "奥斯陆",
+    "copenhagen": "哥本哈根", "dublin": "都柏林", "brussels": "布鲁塞尔",
+    "newark": "纽瓦克", "buffalo": "布法罗", "columbus": "哥伦布",
+    "detroit": "底特律", "minneapolis": "明尼阿波利斯", "st. louis": "圣路易斯",
+    "nashville": "纳什维尔", "charlotte": "夏洛特", "orlando": "奥兰多",
+    "tampa": "坦帕", "austin": "奥斯汀", "san antonio": "圣安东尼奥",
+    "albuquerque": "阿尔伯克基", "tucson": "图森", "mesa": "梅萨",
+    "scottsdale": "斯科茨代尔", "tempe": "坦佩", "chandler": "钱德勒",
+}
+_PROVIDER_ALIASES = [
+    (r"\bAS36352\b|hostpapa|colocrossing", "DediRock"),
+    (r"\bAS35913\b|dedipath", "DediPath"),
+    (r"\bAS31898\b|oracle", "Oracle"), (r"dedirock", "DediRock"),
+    (r"greencloud", "GreenCloud"), (r"racknerd", "RackNerd"),
+    (r"cloudcone", "CloudCone"), (r"digitalocean", "DigitalOcean"),
+    (r"amazon|\baws\b", "Amazon AWS"), (r"google", "Google Cloud"),
+    (r"microsoft|azure", "Microsoft Azure"), (r"vultr", "Vultr"),
+    (r"linode|akamai", "Linode"), (r"hetzner", "Hetzner"), (r"\bovh\b", "OVH"),
+    (r"alibaba|aliyun", "阿里云"), (r"tencent", "腾讯云"), (r"huawei", "华为云"),
+    (r"cloudflare", "Cloudflare"), (r"contabo", "Contabo"),
+    (r"hostinger", "Hostinger"), (r"ionos", "IONOS"), (r"scaleway", "Scaleway"),
+    (r"upcloud", "UpCloud"), (r"kamatera", "Kamatera"),
+    (r"interserver", "InterServer"), (r"buyvm|frantech", "BuyVM"),
+    (r"hosthatch", "HostHatch"), (r"servarica", "ServaRICA"),
+    (r"crunchbits", "Crunchbits"), (r"multacom", "MULTACOM"),
+]
+
+def clean_ip(v):
+    s = str(v or "").strip().lower()
+    if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", s) and all(int(x) <= 255 for x in s.split(".")):
+        a, b = [int(x) for x in s.split(".")[:2]]
+        if a in (0, 10, 127) or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168) \
+                or (a == 169 and b == 254) or a >= 224:
+            return ""
+        return s
+    if re.fullmatch(r"[0-9a-f:]+", s) and ":" in s and not s.startswith(("::1", "fe80", "fc", "fd")):
+        return s
+    return ""
+
+def clean_geo_text(v, maxlen=48):
+    return re.sub(r"\s+", " ", re.sub(r"[<>&\"'`\\]", "", str(v or ""))).strip()[:maxlen]
+
+def normalize_provider(org, isp=""):
+    both = clean_geo_text("%s %s" % (org or "", isp or ""), 120)
+    for pat, name in _PROVIDER_ALIASES:
+        if re.search(pat, both, re.I):
+            return name
+    raw_org = clean_geo_text(org, 80)
+    raw = clean_geo_text(isp or org or "", 80) if re.match(
+        r"(noc|network operations?|operator|unknown)\b", raw_org, re.I) else clean_geo_text(org or isp or "", 80)
+    raw = re.sub(r"^AS\d+\s*[-–—:]?\s*", "", raw, flags=re.I).strip()
+    if not raw or re.fullmatch(r"AS\d+", raw, re.I):
+        return ""
+    cleaned = re.sub(r"\b(llc|inc\.?|ltd\.?|corp\.?|corporation|company|co\.?|gmbh|s\.?a\.?s?\.?|b\.?v\.?|p\.?l\.?c\.?)\b", "", raw, flags=re.I)
+    cleaned = re.sub(r"\b(technologies|technology|solutions|networks|network|systems|hosting|cloud|datacenter|data center|internet services?)\b", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,")
+    return clean_geo_text(cleaned or raw, 32)
+
+def city_zh(city_en, zh_raw=""):
+    zh = clean_geo_text(zh_raw, 32)
+    if zh and re.search(r"[\u3400-\u9fff]", zh):
+        return zh
+    return _CITY_ZH.get(str(city_en or "").strip().lower(), "") or zh
+
+def geo_view(srv):
+    g = srv.get("ip_geo") if isinstance((srv or {}).get("ip_geo"), dict) else {}
+    return {
+        "provider": clean_geo_text(srv.get("provider_manual"), 32) or normalize_provider(g.get("provider", "")),
+        "region_zh": clean_geo_text(srv.get("region_zh_manual"), 32) or clean_geo_text(g.get("city_zh"), 32),
+        "region_en": clean_geo_text(srv.get("region_en_manual"), 48) or clean_geo_text(g.get("city_en"), 48),
+        "provider_auto": normalize_provider(g.get("provider", "")),
+        "region_zh_auto": clean_geo_text(g.get("city_zh"), 32),
+        "region_en_auto": clean_geo_text(g.get("city_en"), 48),
+    }
+
+def geo_needs_lookup(srv, now_sec):
+    ip = clean_ip((srv or {}).get("last_ip"))
+    if not ip:
+        return False
+    if clean_geo_text(srv.get("provider_manual"), 32) and (
+            clean_geo_text(srv.get("region_zh_manual"), 32) or clean_geo_text(srv.get("region_en_manual"), 48)):
+        return False
+    g = srv.get("ip_geo") if isinstance(srv.get("ip_geo"), dict) else {}
+    if g.get("ip") != ip:
+        return True
+    age = now_sec - int(g.get("checked_at") or 0)
+    if not g.get("ok"):
+        return age > 60
+    if not clean_geo_text(g.get("provider"), 32) or not (
+            clean_geo_text(g.get("city_zh"), 32) or clean_geo_text(g.get("city_en"), 48)):
+        return age > 3600
+    return age > 30 * 86400
+
+def _geo_fetch_json(url):
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "vps-panel"})
+    with urllib.request.urlopen(req, timeout=3) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+def _geo_result(ip, org, isp, city, country, zh_raw=""):
+    city_en = clean_geo_text(city, 48)
+    zh = city_zh(city_en, zh_raw)
+    provider = normalize_provider(org, isp)
+    cc = str(country or "").lower() if re.fullmatch(r"[a-zA-Z]{2}", str(country or "")) else ""
+    if not provider and not city_en and not zh:
+        return None
+    return {"ip": ip, "provider": provider, "city_zh": zh, "city_en": city_en,
+            "country": cc, "ok": True}
+
+def lookup_ip_geo(ip, fetch_fn=None):
+    clean = clean_ip(ip)
+    if not clean:
+        return None
+    fetch = fetch_fn or _geo_fetch_json
+    e = urllib.parse.quote(clean, safe="")
+
+    def ipwho():
+        base = "https://ipwho.is/%s?fields=success,country_code,region,city,connection" % e
+        zh = en = None
+        try: zh = fetch(base + "&lang=zh-CN")
+        except Exception: pass
+        try: en = fetch(base + "&lang=en")
+        except Exception: pass
+        d = en if (en or {}).get("success") else (zh if (zh or {}).get("success") else None)
+        if not d:
+            return None
+        conn = d.get("connection") or {}
+        return _geo_result(clean, conn.get("org"), conn.get("isp"),
+                           (en or {}).get("city") or (zh or {}).get("city"),
+                           d.get("country_code"), (zh or {}).get("city"))
+
+    def ipapi_co():
+        j = fetch("https://ipapi.co/%s/json/" % e) or {}
+        if j.get("error"):
+            return None
+        return _geo_result(clean, j.get("org") or j.get("organization"), j.get("isp"),
+                           j.get("city"), j.get("country_code") or j.get("country"))
+
+    def ip_sb():
+        j = fetch("https://api.ip.sb/geoip/%s" % e) or {}
+        return _geo_result(clean, j.get("organization") or j.get("org"), j.get("isp"),
+                           j.get("city"), j.get("country_code") or j.get("country"))
+
+    def ipapi_is():
+        j = fetch("https://api.ipapi.is/?q=%s" % e) or {}
+        comp = (j.get("company") or {}).get("name")
+        loc = j.get("location") or {}
+        return _geo_result(clean, comp or (j.get("asn") or {}).get("org"), comp,
+                           loc.get("city"), loc.get("country_code"))
+
+    def ipinfo():
+        j = fetch("https://ipinfo.io/%s/json" % e) or {}
+        return _geo_result(clean, j.get("org"), j.get("org"), j.get("city"), j.get("country"))
+
+    def freeipapi():
+        j = fetch("https://freeipapi.com/api/json/%s" % e) or {}
+        return _geo_result(clean, j.get("isp") or j.get("organization"), j.get("isp"),
+                           j.get("cityName") or j.get("city"), j.get("countryCode"))
+
+    results = [None] * 6
+    def run(i, fn):
+        try: results[i] = fn()
+        except Exception: results[i] = None
+    threads = [threading.Thread(target=run, args=(i, fn), daemon=True)
+               for i, fn in enumerate((ipwho, ipapi_co, ip_sb, ipapi_is, ipinfo, freeipapi))]
+    for t in threads: t.start()
+    for t in threads: t.join(4)
+    for r in results:
+        if r and r.get("provider") and (r.get("city_en") or r.get("city_zh")):
+            return r
+    for r in results:
+        if r:
+            return r
+    return None
+
+_GEO_SYNCING = {"on": False}
+
+def sync_ip_geo(cfg, now_sec=None):
+    """现有服务器按已知 IP 自动同步服务商/地区；只查到期的，查完存回档案。"""
+    now_sec = int(now_sec or time.time())
+    changed = False
+    for srv in cfg.get("servers", []) or []:
+        if not geo_needs_lookup(srv, now_sec):
+            continue
+        ip = clean_ip(srv.get("last_ip"))
+        try:
+            geo = lookup_ip_geo(ip)
+        except Exception:
+            geo = None
+        srv["ip_geo"] = dict(geo, checked_at=now_sec) if geo else {
+            "ip": ip, "provider": "", "city_zh": "", "city_en": "",
+            "country": "", "ok": False, "checked_at": now_sec}
+        if geo and geo.get("country") and not srv.get("country"):
+            srv["country"] = geo["country"]
+        changed = True
+    if changed:
+        try: save_config(cfg)
+        except Exception: pass
+    return changed
+
+def sync_ip_geo_async(cfg):
+    if _GEO_SYNCING["on"]:
+        return
+    if not any(geo_needs_lookup(s, int(time.time())) for s in cfg.get("servers", []) or []):
+        return
+    _GEO_SYNCING["on"] = True
+    def job():
+        try: sync_ip_geo(cfg)
+        except Exception: pass
+        finally: _GEO_SYNCING["on"] = False
+    threading.Thread(target=job, daemon=True).start()
+
+
 def server_view(srv, now, idx=0):
     st = STATE.get(srv["id"], {})
     p = st.get("payload", {})
@@ -1365,6 +1600,7 @@ def server_view(srv, now, idx=0):
         "expire_date": exp,
         "expire_days": exp_days,
         "server_type": server_type(srv),
+        **geo_view(srv),
         "alive_days": alive_days(srv, last_ts if (last_ts and not online) else None),
         "online_sec": online_seconds(srv, now),
         "online_days": (online_seconds(srv, now) // 86400) if online_seconds(srv, now) is not None else None,
@@ -1404,7 +1640,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .flagimg { width: 23px; height: auto; border-radius: 3px; display: block; }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: #2fbf71; flex: none; }
   .dot.off { background: #c3ccd4; }
-  .name { font-size: 16px; font-weight: 700; color: #1f2937; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .head { flex-wrap: wrap; }
+  .name { font-size: 16px; font-weight: 700; color: #1f2937; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; max-width: 100%; }
+  .regionbadge { flex: none; display: inline-flex; flex-direction: column; align-items: center; text-align: center; line-height: 1.2; padding: 2px 8px; color: #2f6fb2; background: #eaf2fb; border-color: #d3e4f5; white-space: nowrap; }
+  .regionbadge .rzh { font-size: 11.5px; }
+  .regionbadge .ren { font-size: 10px; opacity: .85; }
   .uptime { margin-left: auto; font-size: 12px; color: #66788c; background: #f2f5f8; border-radius: 6px; padding: 2px 7px; white-space: nowrap; }
   .tags { display: flex; gap: 6px; margin: 9px 0 4px; flex-wrap: wrap; align-items: center; }
   .tag { font-size: 11px; color: #5b7186; background: #eef3f7; border: 1px solid #dfe7ee; border-radius: 5px; padding: 1px 6px; }
@@ -1555,6 +1795,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .month { color: #aeaeb2; }
     .month b { color: #fff; }
     .tag { color: #aeaeb2; background: #2c2c2e; border-color: #38383a; }
+    .regionbadge { color: #7fb3ff; background: #12294d; border-color: #1e40af; }
     .tag.green { color: #4ade80; background: #1c3a26; border-color: #2a5238; }
     .tag.warn { color: #f0b429; background: #33270f; border-color: #5a4517; }
     .tag.bad { color: #ff8a80; background: #3d1f1c; border-color: #5c2b26; }
@@ -1780,12 +2021,15 @@ function render(servers) {
     const daysTag = s.server_type === "oracle" ? (s.alive_days ? '<span class="tag">存活 ' + s.alive_days + ' 天</span>' : "") : (s.online_sec !== null && s.online_sec !== undefined ? '<span class="tag">在线 ' + (s.online_days >= 1 ? s.online_days + ' 天' : (s.online_sec >= 3600 ? Math.floor(s.online_sec / 3600) + ' 小时' : Math.max(1, Math.floor(s.online_sec / 60)) + ' 分钟')) + '</span>' : "");
     const oracleBadge = s.server_type === "oracle" ? '<span title="Oracle" style="display:inline-flex;align-items:center;flex:none;line-height:1"><img src="data:image/png;base64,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" alt="ORACLE" width="34" height="34" style="display:block"></span>' : "";
     const archBadge = s.server_type === "oracle" ? ((s.arch === "arm64" || s.arch === "aarch64") ? '<span class="tag" style="flex:none">ARM</span>' : ((s.arch === "x86_64" || s.arch === "amd64") ? '<span class="tag" style="flex:none">AMD</span>' : "")) : "";
+    const providerPrefix = s.provider && String(s.name || "").toLowerCase().indexOf(String(s.provider).toLowerCase()) < 0 ? '<span style="color:' + (s.provider === "Oracle" ? "#c74634" : "inherit") + '">' + esc(s.provider) + '</span> ' : "";
+    const regionParts = [s.region_zh, s.region_en].filter(Boolean).filter(function (x, i, a) { return a.indexOf(x) === i; });
+    const regionBadge = regionParts.length ? '<span class="tag regionbadge">' + regionParts.map(function (x, i) { return '<span class="' + (i === 0 ? "rzh" : "ren") + '">' + esc(x) + '</span>'; }).join("") + '</span>' : "";
     const flagHtml = s.flag ? s.flag : (s.country && /^[a-z]{2}$/.test(s.country) ? "<img class=flagimg src=https://flagcdn.com/w80/" + s.country + ".png alt=" + s.country.toUpperCase() + ">" : "🖥️");
     const av = [s.arch, s.virt].filter(Boolean).join(" · ");
     const avHtml = av ? '<span class="archvirt"' + (s.os ? "" : ' style="margin-left:0"') + '>' + esc(av) + '</span>' : "";
     return '<div class="card" data-id="' + s.id + '">' +
       '<div class="head"><span class="flag">' + flagHtml + '</span><span class="dot' + (s.online ? "" : " off") + '"></span>' +
-      '<span class="name">' + esc(s.name) + '</span>' + oracleBadge + archBadge + '<span class="uptime">⏱ ' + fmtUptime(s.uptime_sec) + '</span><span class="grip">⋮⋮</span></div>' +
+      '<span class="name">' + providerPrefix + esc(s.name) + '</span>' + oracleBadge + archBadge + regionBadge + '<span class="uptime">⏱ ' + fmtUptime(s.uptime_sec) + '</span><span class="grip">⋮⋮</span></div>' +
       ((s.os || av) ? '<div class="osline">' + osIcon(s.os) + esc(s.os) + avHtml + '</div>' : "") +
       ((tags || expTag || daysTag) ? '<div class="tags">' + tags + expTag + daysTag + '</div>' : "") +
       '<div class="row"><div class="lab"><span><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><g fill=\"#cea83c\"><rect x=\"5.9\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"5.9\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"0\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/></g><rect x=\"3.8\" y=\"3.8\" width=\"16.4\" height=\"16.4\" rx=\"2\" fill=\"#333e4d\"/><rect x=\"5.4\" y=\"5.4\" width=\"13.2\" height=\"1.8\" fill=\"#606f84\"/><rect x=\"7.8\" y=\"7.8\" width=\"8.4\" height=\"8.4\" fill=\"#70829a\"/><rect x=\"10\" y=\"10\" width=\"4\" height=\"4\" fill=\"#26313f\"/></svg>CPU (' + s.cores + 'C) ' + (esc(s.cpu_model || "")) + '</span><b>' + Number(s.cpu_pct).toFixed(1) + '%</b></div>' +
@@ -2678,6 +2922,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self._auth_ok():
                 return self._need_auth()
             now = int(time.time())
+            sync_ip_geo_async(self.cfg)
             data = [server_view(s, now, i) for i, s in enumerate(self.cfg.get("servers", []))]
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
@@ -3162,7 +3407,7 @@ def list_servers():
         if period_tz(s) == "utc":
             extra += " | UTC重置"
         print("%s | %s | 上限 %s GB | 计费 %s | 每月%s号重置%s" % (
-            s.get("id"), s.get("name"), s.get("quota_gb", 0),
+            s.get("id"), ((geo_view(s)["provider"] + " ") if geo_view(s)["provider"] and geo_view(s)["provider"].lower() not in str(s.get("name") or "").lower() else "") + str(s.get("name") or ""), s.get("quota_gb", 0),
             s.get("net_mode", "tx"), s.get("reset_day", 1), extra))
 
 
@@ -3766,6 +4011,32 @@ def remove_server(server_id):
     print("已删除服务器：%s（配置和它的历史流量记录都清掉了，其他服务器不受影响）" % server_id)
 
 
+def set_provider(server_id, value):
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            s["provider_manual"] = "" if value.strip().lower() == "clear" else clean_geo_text(value, 32)
+            save_config(cfg)
+            print("已设置：%s 的服务商为 %s（留空/clear 恢复按 IP 自动查）" % (server_id, s["provider_manual"] or "（自动）"))
+            return
+    print("找不到 id 为 %s 的服务器" % server_id)
+
+def set_region(server_id, zh, en=""):
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            if zh.strip().lower() == "clear":
+                s["region_zh_manual"] = ""; s["region_en_manual"] = ""
+            else:
+                s["region_zh_manual"] = clean_geo_text(zh, 32)
+                s["region_en_manual"] = clean_geo_text(en, 48)
+            save_config(cfg)
+            print("已设置：%s 的地区为 %s %s（clear 恢复按 IP 自动查）" % (
+                server_id, s["region_zh_manual"] or "（自动）", s["region_en_manual"]))
+            return
+    print("找不到 id 为 %s 的服务器" % server_id)
+
+
 def main():
     if len(sys.argv) >= 4 and sys.argv[1] == "add-server":
         add_server(
@@ -3856,6 +4127,12 @@ def main():
         return
     if len(sys.argv) >= 4 and sys.argv[1] == "set-created":
         set_created(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-provider":
+        set_provider(sys.argv[2], " ".join(sys.argv[3:]))
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-region":
+        set_region(sys.argv[2], sys.argv[3], " ".join(sys.argv[4:]))
         return
     if len(sys.argv) >= 4 and sys.argv[1] == "set-country":
         set_country(sys.argv[2], sys.argv[3])
