@@ -704,11 +704,275 @@ def check_alerts(cfg):
                 pass
 
 
+
+# ---------- 域名到期提醒（同步 CF 版 v20261221.3） ----------
+# 独立于服务器监控：没有挂任何 VPS 也照样提醒。Telegram + 方糖同时发
+# （不走普通告警先后顺序），每阶段每通道连发 3 个成功天数；方糖当天
+# 免费额度（5 条）用完顺延第二天，失败不计数。北京时间上午 9-12 点发。
+DOMAIN_SEND_HOUR = 9
+SERVERCHAN_DAILY_LIMIT = 5
+DEFAULT_DOMAINS = [
+    {"id": "seed-1", "domain": "corg.cc.cd", "start": "2026-08-25", "expiry": "2027-08-25"},
+    {"id": "seed-2", "domain": "corg.de5.net", "start": "2026-09-08", "expiry": "2027-09-08"},
+    {"id": "seed-3", "domain": "corg.ccwu.cc", "start": "2026-09-25", "expiry": "2036-09-25"},
+]
+
+
+def _ymd(s):
+    try:
+        dt = datetime.strptime(str(s or "").strip(), "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    return dt if dt.strftime("%Y-%m-%d") == str(s).strip() else None
+
+
+def _add_months(d, months):
+    total = d.year * 12 + (d.month - 1) + months
+    y, m = divmod(total, 12)
+    m += 1
+    return d.replace(year=y, month=m, day=min(d.day, calendar.monthrange(y, m)[1]))
+
+
+def _validity_years(start, expiry):
+    for n in range(1, 51):
+        if _add_months(start, n * 12) == expiry:
+            return n
+    return None
+
+
+def _validity_label(start, expiry):
+    n = _validity_years(start, expiry)
+    if n:
+        return "%d 年" % n
+    days = (expiry - start).days
+    return "%d 天" % days if days > 0 else "-"
+
+
+def _next_cycle(start, expiry):
+    n = _validity_years(start, expiry)
+    if n:
+        return expiry, _add_months(expiry, n * 12)
+    return expiry, expiry + timedelta(days=max(1, (expiry - start).days))
+
+
+def _reminder_stages(expiry, lead_months):
+    lead = max(1, min(12, int(lead_months or 2)))
+    raw = [("lead", "到期前 %d 个月" % lead, _add_months(expiry, -lead)),
+           ("m1", "到期前 1 个月", _add_months(expiry, -1)),
+           ("d7", "到期前 7 天", expiry - timedelta(days=7)),
+           ("d0", "到期当天", expiry)]
+    seen, out = set(), []
+    for key, label, dt in raw:
+        if dt in seen:
+            continue
+        seen.add(dt)
+        out.append((key, label, dt))
+    return sorted(out, key=lambda x: x[2])
+
+
+def _beijing_now(now_ts=None):
+    return datetime.fromtimestamp(now_ts or time.time(), timezone(timedelta(hours=8)))
+
+
+def normalize_domain_reminders(raw):
+    v = raw if isinstance(raw, dict) else {}
+    domains = []
+    for d in (v.get("domains") or [])[:20]:
+        if not isinstance(d, dict):
+            continue
+        start, expiry = _ymd(d.get("start")), _ymd(d.get("expiry"))
+        if not d.get("id") or not d.get("domain") or not start or not expiry or not start < expiry:
+            continue
+        prev = d.get("prev") if isinstance(d.get("prev"), dict) else None
+        if prev and not (_ymd(prev.get("start")) and _ymd(prev.get("expiry"))):
+            prev = None
+        domains.append({
+            "id": str(d["id"])[:64],
+            "domain": str(d["domain"]).strip().lower()[:253],
+            "start": start.strftime("%Y-%m-%d"), "expiry": expiry.strftime("%Y-%m-%d"),
+            "last_activated_at": max(0, int(d.get("last_activated_at") or 0)),
+            "prev": prev,
+            "rounds": d.get("rounds") if isinstance(d.get("rounds"), dict) else {},
+        })
+    seeded = v.get("seeded") is True or bool(domains)
+    if not seeded:
+        domains = [dict(d, last_activated_at=0, prev=None, rounds={}) for d in DEFAULT_DOMAINS]
+    try:
+        lead = int(v.get("lead_months"))
+    except (TypeError, ValueError):
+        lead = 2
+    return {"enabled": v.get("enabled") is not False,
+            "lead_months": lead if 1 <= lead <= 12 else 2,
+            "seeded": True, "domains": domains}
+
+
+def domain_cfg(cfg, persist=False):
+    """取域名提醒配置（空时预填默认三个域名）；有变化时写回 config。"""
+    before = json.dumps(cfg.get("domain_reminders"), sort_keys=True, ensure_ascii=False)
+    out = normalize_domain_reminders(cfg.get("domain_reminders"))
+    cfg["domain_reminders"] = out
+    if persist and json.dumps(out, sort_keys=True, ensure_ascii=False) != before:
+        try:
+            save_config(cfg)
+        except Exception:
+            pass
+    return out
+
+
+def domain_view(cfg, now_ts=None):
+    dc = domain_cfg(cfg)
+    today = _beijing_now(now_ts).date()
+    rows = []
+    for d in dc["domains"]:
+        start, expiry = _ymd(d["start"]), _ymd(d["expiry"])
+        stages = _reminder_stages(expiry, dc["lead_months"])
+        first = stages[0]
+        can = today >= first[2]
+        nxt = next((s for s in stages if s[2] > today), None)
+        ns, ne = _next_cycle(start, expiry)
+        rows.append({
+            "id": d["id"], "domain": d["domain"], "start": d["start"], "expiry": d["expiry"],
+            "validity": _validity_label(start, expiry),
+            "next_cycle": {"start": ns.strftime("%Y-%m-%d"), "expiry": ne.strftime("%Y-%m-%d")},
+            "can_activate": can, "activate_from": first[2].strftime("%Y-%m-%d"),
+            "next_reminder": (("%s（%s）" % (nxt[2], nxt[1])) if nxt else "正在提醒中") if can
+                             else "%s 上午（%s）" % (first[2], first[1]),
+            "last_activated_at": d["last_activated_at"],
+            "last_activated_text": _beijing_now(d["last_activated_at"]).strftime("%Y-%m-%d %H:%M") if d["last_activated_at"] else "",
+            "can_undo": bool(d.get("prev")),
+            "prev_range": "%s ～ %s" % (d["prev"]["start"], d["prev"]["expiry"]) if d.get("prev") else "",
+        })
+    return {"enabled": dc["enabled"], "lead_months": dc["lead_months"], "domains": rows}
+
+
+def _send_telegram(cfg, text):
+    tg = (cfg.get("alerts") or {}).get("telegram") or {}
+    if not (tg.get("bot_token") and tg.get("chat_id")):
+        return False
+    try:
+        data = urllib.parse.urlencode({"chat_id": tg["chat_id"], "text": text}).encode()
+        req = urllib.request.Request("https://api.telegram.org/bot%s/sendMessage" % tg["bot_token"], data=data)
+        urllib.request.urlopen(req, timeout=10).read()
+        return True
+    except Exception as e:
+        print("Telegram 推送失败:", e, file=sys.stderr)
+        return False
+
+
+def _send_serverchan(cfg, text):
+    sckey = (cfg.get("alerts") or {}).get("serverchan_sendkey")
+    if not sckey:
+        return False
+    try:
+        first, _, rest = text.partition("\n")
+        data = urllib.parse.urlencode({"title": first, "desp": rest or first}).encode()
+        req = urllib.request.Request("https://sctapi.ftqq.com/%s.send" % sckey, data=data)
+        urllib.request.urlopen(req, timeout=10).read()
+        return True
+    except Exception as e:
+        print("Server酱推送失败:", e, file=sys.stderr)
+        return False
+
+
+def check_domain_reminders(cfg, now_ts=None, senders=None):
+    """域名到期提醒一轮检查；返回已发列表。senders 可注入便于测试。"""
+    now_ts = now_ts or int(time.time())
+    bj = _beijing_now(now_ts)
+    dc = domain_cfg(cfg, persist=True)
+    if not dc["enabled"] or not dc["domains"]:
+        return []
+    if not (DOMAIN_SEND_HOUR <= bj.hour < DOMAIN_SEND_HOUR + 3):
+        return []
+    today = bj.date()
+    today_s = today.strftime("%Y-%m-%d")
+    title = str(cfg.get("site_title") or "Boss j的服务器")
+    daily = cfg.get("serverchan_daily") if isinstance(cfg.get("serverchan_daily"), dict) else {}
+    if daily.get("date") != today_s:
+        daily = {"date": today_s, "count": 0}
+    cfg["serverchan_daily"] = daily
+    reserved = [0]
+    lock = threading.Lock()
+
+    def sc_send(text):
+        with lock:
+            if daily["count"] + reserved[0] >= SERVERCHAN_DAILY_LIMIT:
+                return None  # 额度用完，顺延明天，不计数
+            reserved[0] += 1
+        ok = (senders or {}).get("serverchan", lambda t: _send_serverchan(cfg, t))(text)
+        with lock:
+            reserved[0] -= 1
+            if ok:
+                daily["count"] += 1
+        return bool(ok)
+
+    send_map = {"telegram": (senders or {}).get("telegram", lambda t: _send_telegram(cfg, "[%s] %s" % (title, t))),
+                "serverchan": lambda t: sc_send("[%s] %s" % (title, t))}
+    sent, changed = [], False
+    for d in dc["domains"]:
+        expiry = _ymd(d["expiry"])
+        stages = _reminder_stages(expiry, dc["lead_months"])
+        jobs = []
+        for ch in ("telegram", "serverchan"):
+            def state(key):
+                c = ((d["rounds"].get(key) or {}).get(ch) or {})
+                return {"count": max(0, min(3, int(c.get("count") or 0))),
+                        "last_attempt": c.get("last_attempt") or "",
+                        "last_success": c.get("last_success") or ""}
+            if any(state(s[0])["last_attempt"] == today_s for s in stages):
+                continue
+            stage = next((s for s in stages if s[2] <= today and state(s[0])["count"] < 3), None)
+            if not stage:
+                continue
+            st = state(stage[0])
+            days_left = (expiry - today).days
+            when = "还有 %d 天到期" % days_left if days_left > 0 else "今天到期" if days_left == 0 else "已过期 %d 天" % -days_left
+            text = ("⏰ 域名到期提醒：%s\n有效期 %s ～ %s（%s），%s。\n"
+                    "这是「%s」提醒的第 %d/3 天（%s）。请去域名网站激活下一个周期，"
+                    "激活成功后到面板最下面「域名到期提醒」点「今年已激活」。") % (
+                d["domain"], d["start"], d["expiry"], _validity_label(_ymd(d["start"]), expiry), when,
+                stage[1], st["count"] + 1, "Telegram" if ch == "telegram" else "方糖")
+            jobs.append((ch, stage, st, text))
+        if not jobs:
+            continue
+        results = {}
+        threads = [threading.Thread(target=lambda j=j: results.__setitem__(j[0], _safe_send(send_map[j[0]], j[3])))
+                   for j in jobs]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for ch, stage, st, _text in jobs:
+            ok = results.get(ch) is True
+            d["rounds"].setdefault(stage[0], {})[ch] = {
+                "count": st["count"] + 1 if ok else st["count"],
+                "last_attempt": today_s,
+                "last_success": today_s if ok else st["last_success"]}
+            changed = True
+            if ok:
+                sent.append({"domain": d["domain"], "stage": stage[0], "channel": ch, "count": st["count"] + 1})
+                db_add_event("", "domain", "⏰ 域名到期提醒已发（%s 第 %d/3 天）：%s" % (
+                    "Telegram" if ch == "telegram" else "方糖", st["count"] + 1, d["domain"]))
+    if changed:
+        try:
+            save_config(cfg)
+        except Exception:
+            pass
+    return sent
+
+
+def _safe_send(fn, text):
+    try:
+        return fn(text)
+    except Exception:
+        return False
+
+
 def alert_loop(cfg):
     interval = float(cfg.get("alerts", {}).get("check_seconds", 60))
     while True:
         try:
             check_alerts(cfg)
+            check_domain_reminders(cfg)
         except Exception as e:
             print("告警检查出错:", e, file=sys.stderr)
         time.sleep(interval)
@@ -1270,16 +1534,70 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .ranktag.worst { color: #ff8a80; background: #3d1f1c; }
     .cmpnote { color: #8e8e93; }
   }
+  .domstatus { font-size: 12px; margin: 0 2px 8px; }
+  .domstatus .ok { color: #1d9e5f; } .domstatus .off { color: #d33a2c; }
+  .domcard { background: #fff; border: 1px solid #dde4ea; border-radius: 14px; padding: 14px 16px; margin-top: 14px; }
+  .domcard h2 { font-size: 15px; margin-bottom: 8px; color: #3a4656; }
+  .domcard small { color: #8a97a5; }
+  .domswrow { display: flex; align-items: center; gap: 10px; }
+  .domswrow .grow { flex: 1; font-size: 14px; }
+  .domswrow .grow small { display: block; margin-top: 3px; }
+  .switch { position: relative; width: 51px; height: 31px; flex: none; }
+  .switch input { opacity: 0; width: 100%; height: 100%; position: absolute; margin: 0; cursor: pointer; z-index: 2; }
+  .switch .track { position: absolute; inset: 0; border-radius: 16px; background: #e5e5ea; transition: background .2s; }
+  .switch .knob { position: absolute; top: 2px; left: 2px; width: 27px; height: 27px; border-radius: 50%; background: #fff; box-shadow: 0 2px 6px rgba(0,0,0,.25); transition: left .2s; }
+  .switch input:checked ~ .track { background: #30d158; }
+  .switch input:checked ~ .knob { left: 22px; }
+  .domlead { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; font-size: 14px; }
+  .domlead input { width: 76px; }
+  .domcard input[type="text"], .domcard input[type="number"], .domcard input[type="date"] { padding: 8px 10px; border: 1px solid #d5dde5; border-radius: 8px; font-size: 14px; background: #fff; color: #2b3440; }
+  .domrow { border-top: 1px dashed #e3eaf0; padding: 10px 0; }
+  .domhead { display: flex; align-items: center; gap: 8px; }
+  .domhead b { flex: 1; font-size: 15px; word-break: break-all; }
+  .domdates { display: flex; align-items: center; gap: 6px; margin-top: 7px; }
+  .domdates input { flex: 1; min-width: 0; }
+  .dommeta { color: #8a97a5; font-size: 12.5px; margin-top: 6px; line-height: 1.5; }
+  .domcard button { padding: 7px 14px; border: 0; border-radius: 8px; background: #2f7de1; color: #fff; font-size: 13.5px; cursor: pointer; margin: 8px 8px 0 0; }
+  .domcard button.ghost { background: #fff; color: #2f7de1; border: 1px solid #c9d8e8; }
+  .domcard button.danger { background: #d33a2c; }
+  .domcard button:disabled { background: #e5e5ea; color: #8a97a5; cursor: default; }
+  .modalwrap { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.4); z-index: 50; align-items: center; justify-content: center; padding: 20px; }
+  .modalwrap.show { display: flex; }
+  .modal { background: #fff; border-radius: 14px; padding: 18px; max-width: 380px; width: 100%; }
+  .modal h3 { font-size: 16px; margin-bottom: 8px; }
+  .modal p { font-size: 14px; color: #54687c; line-height: 1.6; }
+  .mbtns { display: flex; gap: 10px; margin-top: 14px; }
+  .mbtns button { flex: 1; padding: 10px; border-radius: 9px; border: 0; font-size: 14px; cursor: pointer; background: #2f7de1; color: #fff; }
+  .mbtns button.ghost { background: #eef1f4; color: #2b3440; }
+  .mbtns button.danger { background: #d33a2c; }
+  @media (prefers-color-scheme: dark) {
+    .domcard, .modal { background: #1c1c1e; border-color: #333; }
+    .domcard h2, .domhead b, .modal h3 { color: #f2f2f7; }
+    .domcard input[type="text"], .domcard input[type="number"], .domcard input[type="date"] { background: #2c2c2e; border-color: #444; color: #f2f2f7; }
+    .domcard button.ghost { background: #2c2c2e; }
+  }
 </style>
 </head>
 <body>
 <div id="viewHome" class="view on">
+<div class="domstatus" id="domainStatus"></div>
 <h1><button class="sortbtn" id="sortBtn" type="button">排序</button><button class="cmpbtn" id="cmpBtn" type="button">全部对比</button>__SITE_TITLE__<small id="clock"></small></h1>
 <div class="pairbar" id="pairbar"></div>
 <div class="sortbar" id="sortbar">长按拖动卡片调整顺序，松手自动保存，单点任意卡片退出 <button id="sortExit" type="button">退出排序</button></div>
 <div class="summary" id="summary"></div>
 <div class="grid" id="grid"></div>
 <div class="events"><h2>最近事件</h2><div id="events"><div class="ev">暂无事件</div></div></div>
+<div class="domcard" id="domain_card"><h2>域名到期提醒</h2>
+<div class="domswrow"><span class="grow">域名到期提醒<small>没有挂任何 VPS 也会提醒；Telegram 和方糖同时发，各连发 3 天</small></span><span id="st_domain_on">开启</span><label class="switch"><input type="checkbox" id="domain_on" checked onchange="toggleDomainReminders(this)"><span class="track"></span><span class="knob"></span></label></div>
+<div class="domlead"><span>提前</span><input id="domain_lead" type="number" min="1" max="12" step="1" value="2"><span>个月提醒</span><button class="ghost" style="margin:0" onclick="saveDomainLead()">保存</button><small>默认 2 个月，所有域名共用</small></div>
+<div id="domain_list"></div>
+<div class="domrow"><b style="font-size:14px">手动添加域名</b>
+<div style="margin-top:7px"><input id="nd_domain" type="text" placeholder="域名 example.com" autocapitalize="none" style="width:100%"></div>
+<div class="domdates"><input id="nd_start" type="date" aria-label="开始时间"><span>～</span><input id="nd_expiry" type="date" aria-label="到期时间"></div>
+<button onclick="addDomain()">＋ 添加域名</button></div>
+<small>系统按开始～到期自动算有效期年限，每周期到期前提前所填月数开始提醒（北京时间上午 9 点后发）；没点「今年已激活」时，1 个月、7 天、到期当天再各提醒一轮。Telegram 和方糖同时发、没有先后顺序，每轮每通道连发 3 个成功天数，没发成功不算、第二天继续；方糖当天免费额度用完就顺延到第二天，直到成功连发满 3 天。</small></div>
+<div class="modalwrap" id="domain_modal"><div class="modal"><h3 id="dm_title"></h3><p id="dm_text"></p>
+<div class="mbtns"><button class="ghost" onclick="closeDomainModal(false)">取消</button><button id="dm_ok" onclick="closeDomainModal(true)"></button></div></div></div>
 </div>
 <div id="viewDetail" class="view"></div>
 <div id="viewCompare" class="view"></div>
@@ -1990,6 +2308,105 @@ setInterval(function () {
   if (curView === "detail") loadDetail();
   else if (curView === "compare") loadCompare();
 }, 60000);
+var DOMAIN_DATA = null;
+function domEsc(s) { return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+function domVal(id) { var e = document.getElementById(id); return e ? e.value : ""; }
+function renderDomains(dr) {
+  if (!dr) return;
+  DOMAIN_DATA = dr;
+  var on = dr.enabled !== false;
+  document.getElementById("domainStatus").innerHTML = on
+    ? '<span class="ok">域名到期提醒 ✓</span>' : '<span class="off">域名到期提醒 ✕</span>';
+  document.getElementById("domain_on").checked = on;
+  document.getElementById("st_domain_on").textContent = on ? "开启" : "关闭";
+  document.getElementById("domain_lead").value = dr.lead_months || 2;
+  var list = dr.domains || [];
+  document.getElementById("domain_list").innerHTML = list.length ? list.map(function (d) {
+    return '<div class="domrow"><div class="domhead"><b>' + domEsc(d.domain) + '</b>' +
+      '<button style="margin:0;flex:none" ' + (d.can_activate ? '' : 'disabled ') + 'data-id="' + d.id + '" onclick="activateDomain(this.dataset.id)">' + (d.last_activated_at && !d.can_activate ? '今年已激活 ✓' : '今年已激活') + '</button></div>' +
+      '<input type="hidden" id="dm_domain_' + d.id + '" value="' + domEsc(d.domain) + '">' +
+      '<div class="domdates"><input id="dm_start_' + d.id + '" type="date" aria-label="开始时间" value="' + domEsc(d.start) + '"><span>～</span><input id="dm_expiry_' + d.id + '" type="date" aria-label="到期时间" value="' + domEsc(d.expiry) + '"></div>' +
+      '<div class="dommeta">有效期 <b>' + domEsc(d.validity) + '</b> · 下次提醒：<b>' + domEsc(d.next_reminder) + '</b>' +
+      (d.can_activate ? '' : '<br>' + domEsc(d.activate_from) + ' 开始提醒后「今年已激活」按钮才亮') +
+      (d.last_activated_text ? '<br>上次点「已激活」：' + domEsc(d.last_activated_text) + '（北京时间）' : '') + '</div>' +
+      '<button class="ghost" data-id="' + d.id + '" onclick="saveDomain(this.dataset.id)">保存修改</button>' +
+      '<button class="danger" data-id="' + d.id + '" onclick="deleteDomain(this.dataset.id)">删除域名</button>' +
+      (d.can_undo ? '<button class="ghost" style="color:#dc2626;border-color:#f0c9c9" data-id="' + d.id + '" onclick="undoDomain(this.dataset.id)">点错了，恢复上一周期（' + domEsc(d.prev_range) + '）</button>' : '') +
+      '</div>';
+  }).join("") : '<div class="dommeta" style="padding:10px 0">还没有添加域名，在下面手动添加。</div>';
+}
+function findDomain(id) { return ((DOMAIN_DATA || {}).domains || []).filter(function (x) { return x.id === id; })[0]; }
+var domainModalCb = null;
+function showDomainModal(title, html, okText, danger, cb) {
+  document.getElementById("dm_title").textContent = title;
+  document.getElementById("dm_text").innerHTML = html;
+  var ok = document.getElementById("dm_ok");
+  ok.textContent = okText; ok.className = danger ? "danger" : "";
+  domainModalCb = cb;
+  document.getElementById("domain_modal").className = "modalwrap show";
+}
+function closeDomainModal(yes) {
+  document.getElementById("domain_modal").className = "modalwrap";
+  var cb = domainModalCb; domainModalCb = null; if (cb) cb(yes);
+}
+function domainPost(body) {
+  return fetch("/api/domain-reminders", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+    .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || "保存失败"); return d; }); })
+    .then(function (d) { renderDomains(d.domain_reminders); return d; });
+}
+function toggleDomainReminders(input) {
+  var on = input.checked;
+  if (!on) {
+    input.checked = true;
+    showDomainModal("确定关闭域名到期提醒？", "关闭后，域名到期前不再发 Telegram 和方糖提醒，可能错过激活时间，域名会失效。", "确定关闭", true, function (yes) {
+      if (!yes) return;
+      input.disabled = true;
+      domainPost({ action: "toggle", enabled: false }).catch(function (e) { renderDomains(DOMAIN_DATA); alert(e.message); })
+        .then(function () { input.disabled = false; });
+    });
+    return;
+  }
+  input.disabled = true;
+  domainPost({ action: "toggle", enabled: true }).catch(function (e) { input.checked = false; alert(e.message); })
+    .then(function () { input.disabled = false; });
+}
+function saveDomainLead() {
+  domainPost({ action: "lead", lead_months: Number(domVal("domain_lead") || 2) }).catch(function (e) { alert(e.message); });
+}
+function addDomain() {
+  domainPost({ action: "add", domain: domVal("nd_domain").trim(), start: domVal("nd_start"), expiry: domVal("nd_expiry") })
+    .then(function () { document.getElementById("nd_domain").value = ""; document.getElementById("nd_start").value = ""; document.getElementById("nd_expiry").value = ""; })
+    .catch(function (e) { alert(e.message); });
+}
+function saveDomain(id) {
+  domainPost({ action: "update", id: id, domain: domVal("dm_domain_" + id).trim(), start: domVal("dm_start_" + id), expiry: domVal("dm_expiry_" + id) })
+    .catch(function (e) { alert(e.message); });
+}
+function deleteDomain(id) {
+  var d = findDomain(id); if (!d) return;
+  showDomainModal("删除这个域名？", domEsc(d.domain) + "（" + domEsc(d.start) + " ～ " + domEsc(d.expiry) + "）<br>删除后不再提醒这个域名。", "确定删除", true, function (yes) {
+    if (!yes) return;
+    domainPost({ action: "delete", id: id }).catch(function (e) { alert(e.message); });
+  });
+}
+function activateDomain(id) {
+  var d = findDomain(id); if (!d || !d.can_activate) return;
+  showDomainModal("确认今年已激活？",
+    domEsc(d.domain) + "<br>" + domEsc(d.start) + " ～ " + domEsc(d.expiry) + "<br>↓ 滚到下一周期 ↓<br><b>" + domEsc(d.next_cycle.start) + " ～ " + domEsc(d.next_cycle.expiry) + "</b><br>确认后本轮提醒停止。请确认你已经在域名网站激活成功。",
+    "已激活，确认", false, function (yes) {
+      if (!yes) return;
+      domainPost({ action: "activate", id: id }).catch(function (e) { alert(e.message); });
+    });
+}
+function undoDomain(id) {
+  domainPost({ action: "undo", id: id }).catch(function (e) { alert(e.message); });
+}
+function loadDomains() {
+  fetch("/api/domain-reminders").then(function (r) { return r.json(); })
+    .then(function (d) { renderDomains(d.domain_reminders); }).catch(function () {});
+}
+loadDomains();
+
 </script>
 </body>
 </html>
@@ -2190,6 +2607,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif path == "/api/domain-reminders":
+            if not self._auth_ok():
+                return self._need_auth()
+            domain_cfg(self.cfg, persist=True)
+            return self._send_json({"ok": True, "domain_reminders": domain_view(self.cfg)})
         elif path == "/api/events":
             if not self._auth_ok():
                 return self._need_auth()
@@ -2397,6 +2819,104 @@ class Handler(BaseHTTPRequestHandler):
             return self._handle_login()
         if path == "/api/pair":
             return self._handle_pair()
+        if path == "/api/domain-reminders":
+            if not self._auth_ok():
+                return self._need_auth()
+            if not self._same_origin():
+                return self._send_json({"error": "请求来源不对"}, 403)
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                return self._send_json({"error": "请求格式不对"}, 400)
+            dc = domain_cfg(self.cfg, persist=True)
+            action = str(data.get("action") or "")
+            def find_domain():
+                return next((x for x in dc["domains"] if x["id"] == str(data.get("id") or "")), None)
+            def valid_input(domain, start, expiry):
+                dm = str(domain or "").strip().lower()
+                if not re.fullmatch(r"(?=.{1,253}$)[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", dm):
+                    return "域名格式不对，要像 example.com"
+                if not _ymd(start) or not _ymd(expiry):
+                    return "开始时间和到期时间都要填（年-月-日）"
+                if not start < expiry:
+                    return "到期时间要晚于开始时间"
+                return ""
+            if action == "toggle":
+                if not isinstance(data.get("enabled"), bool):
+                    return self._send_json({"error": "enabled 必须是 true 或 false"}, 400)
+                dc["enabled"] = data["enabled"]
+            elif action == "lead":
+                try:
+                    lead = int(data.get("lead_months"))
+                except (TypeError, ValueError):
+                    lead = 0
+                if not 1 <= lead <= 12:
+                    return self._send_json({"error": "提前月数填 1-12"}, 400)
+                dc["lead_months"] = lead
+            elif action == "add":
+                err = valid_input(data.get("domain"), data.get("start"), data.get("expiry"))
+                if err:
+                    return self._send_json({"error": err}, 400)
+                dm = str(data["domain"]).strip().lower()
+                if any(x["domain"] == dm for x in dc["domains"]):
+                    return self._send_json({"error": "这个域名已经添加过了"}, 409)
+                if len(dc["domains"]) >= 20:
+                    return self._send_json({"error": "域名最多添加 20 个"}, 400)
+                dc["domains"].append({"id": "d" + secrets.token_hex(6), "domain": dm,
+                    "start": data["start"], "expiry": data["expiry"],
+                    "last_activated_at": 0, "prev": None, "rounds": {}})
+            elif action == "update":
+                d = find_domain()
+                if not d:
+                    return self._send_json({"error": "域名不存在"}, 404)
+                err = valid_input(data.get("domain"), data.get("start"), data.get("expiry"))
+                if err:
+                    return self._send_json({"error": err}, 400)
+                dm = str(data["domain"]).strip().lower()
+                if any(x["id"] != d["id"] and x["domain"] == dm for x in dc["domains"]):
+                    return self._send_json({"error": "这个域名已经添加过了"}, 409)
+                if dm != d["domain"] or data["start"] != d["start"] or data["expiry"] != d["expiry"]:
+                    d["domain"], d["start"], d["expiry"] = dm, data["start"], data["expiry"]
+                    d["rounds"], d["prev"] = {}, None
+            elif action == "delete":
+                d = find_domain()
+                if not d:
+                    return self._send_json({"error": "域名不存在"}, 404)
+                dc["domains"] = [x for x in dc["domains"] if x["id"] != d["id"]]
+            elif action == "activate":
+                d = find_domain()
+                if not d:
+                    return self._send_json({"error": "域名不存在"}, 404)
+                first = _reminder_stages(_ymd(d["expiry"]), dc["lead_months"])[0]
+                if _beijing_now().date() < first[2]:
+                    return self._send_json({"error": "还没到提醒时间（%s 开始），按钮暂时不能点" % first[2]}, 409)
+                ns, ne = _next_cycle(_ymd(d["start"]), _ymd(d["expiry"]))
+                d["prev"] = {"start": d["start"], "expiry": d["expiry"],
+                             "last_activated_at": d["last_activated_at"], "rounds": d["rounds"]}
+                d["start"], d["expiry"] = ns.strftime("%Y-%m-%d"), ne.strftime("%Y-%m-%d")
+                d["rounds"] = {}
+                d["last_activated_at"] = int(time.time())
+                db_add_event("", "domain", "✅ 域名已激活并滚到下一周期：%s（%s ～ %s）" % (d["domain"], d["start"], d["expiry"]))
+            elif action == "undo":
+                d = find_domain()
+                if not d:
+                    return self._send_json({"error": "域名不存在"}, 404)
+                if not d.get("prev"):
+                    return self._send_json({"error": "没有可恢复的上一周期"}, 409)
+                d["start"], d["expiry"] = d["prev"]["start"], d["prev"]["expiry"]
+                d["last_activated_at"] = d["prev"].get("last_activated_at", 0)
+                d["rounds"] = d["prev"].get("rounds") or {}
+                d["prev"] = None
+                db_add_event("", "domain", "↩️ 域名已恢复上一周期：%s（%s ～ %s），本轮提醒继续" % (d["domain"], d["start"], d["expiry"]))
+            else:
+                return self._send_json({"error": "未知操作"}, 400)
+            self.cfg["domain_reminders"] = dc
+            try:
+                save_config(self.cfg)
+            except Exception:
+                return self._send_json({"error": "保存失败"}, 500)
+            return self._send_json({"ok": True, "domain_reminders": domain_view(self.cfg)})
         if path == "/api/order":
             if not self._auth_ok():
                 return self._need_auth()
