@@ -1651,7 +1651,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .dot.off { background: #c3ccd4; }
   .head { flex-wrap: wrap; }
   .name { font-size: 16px; font-weight: 700; color: #1f2937; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; max-width: 100%; }
-  .regionbadge { flex: none; display: inline-flex; flex-direction: column; align-items: center; text-align: center; line-height: 1.2; padding: 2px 8px; color: #2f6fb2; background: #eaf2fb; border-color: #d3e4f5; white-space: nowrap; }
+  .regionbadge { margin-left: 6px; flex: none; display: inline-flex; flex-direction: column; align-items: center; text-align: center; line-height: 1.2; padding: 2px 8px; color: #2f6fb2; background: #eaf2fb; border-color: #d3e4f5; white-space: nowrap; }
   .regionbadge .rzh { font-size: 11.5px; }
   .regionbadge .ren { font-size: 10px; opacity: .85; }
   .uptime { margin-left: auto; font-size: 12px; color: #66788c; background: #f2f5f8; border-radius: 6px; padding: 2px 7px; white-space: nowrap; }
