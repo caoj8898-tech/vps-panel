@@ -510,7 +510,7 @@ def history_api(cfg, server_id, range_key):
         "loss_avg": _round2(loss_avg),
         "samples": cnt,
     }
-    return {"id": server_id, "name": srv.get("name", server_id), "color": color,
+    return {"id": server_id, "name": server_display_name(srv), "color": color,
             "os": srv.get("os", ""), "arch": srv.get("arch", ""), "virt": srv.get("virt", ""),
             "range": range_key, "bucket": bucket, "from": from_ts, "to": now,
             "series": series, "stats": stats}
@@ -540,7 +540,7 @@ def compare_api(cfg, metric, range_key):
             series = _series(history_buckets(srv["id"], from_ts, bucket), col)
             evening, day_avg, peak = _metric_stats(srv["id"], col, from_ts)
         servers.append({
-            "id": srv["id"], "name": srv.get("name", srv["id"]),
+            "id": srv["id"], "name": server_display_name(srv),
             "color": server_color(i), "series": series,
             "evening_avg": _round2(evening), "day_avg": _round2(day_avg),
             "peak": _round2(peak),
@@ -633,7 +633,7 @@ def check_alerts(cfg):
     offline_sec = float(alerts.get("offline_minutes", 5)) * 60
     for srv in cfg.get("servers", []):
         sid = srv["id"]
-        name = srv.get("name", sid)
+        name = server_display_name(srv)
         # 流量阈值：每个阈值每个周期只发一次
         quota = float(srv.get("quota_gb", 0)) * (1000 ** 3)
         if quota > 0:
@@ -1183,7 +1183,7 @@ def handle_report(srv, payload, cfg=None):
             except Exception:
                 pass
             if old_ip:
-                msg = "🌐 IP 变更：%s 的出口 IP 从 %s 变成了 %s" % (srv.get("name", srv["id"]), old_ip, ip)
+                msg = "🌐 IP 变更：%s 的出口 IP 从 %s 变成了 %s" % (server_display_name(srv), old_ip, ip)
                 if cfg.get("alerts", {}).get("enabled", True):
                     notify(cfg, msg)
                 db_add_event(srv["id"], "ip", msg)
@@ -1321,6 +1321,14 @@ def geo_view(srv):
         "region_zh_auto": clean_geo_text(g.get("city_zh"), 32),
         "region_en_auto": clean_geo_text(g.get("city_en"), 48),
     }
+
+def server_display_name(srv):
+    """手动名可为空：空时只显示服务商，服务商也没有才退回 id（同步 CF 版 v20261221.11）。"""
+    name = str((srv or {}).get("name") or "").strip()
+    provider = geo_view(srv or {})["provider"]
+    if not name:
+        return provider or (srv or {}).get("id", "")
+    return (provider + " " + name) if provider and provider.lower() not in name.lower() else name
 
 def geo_needs_lookup(srv, now_sec):
     ip = clean_ip((srv or {}).get("last_ip"))
@@ -1482,7 +1490,8 @@ def server_view(srv, now, idx=0):
             exp_days = None
     return {
         "id": srv["id"],
-        "name": srv.get("name", srv["id"]),
+        "name": str(srv.get("name") or "").strip(),
+        "display_name": server_display_name(srv),
         "color": server_color(idx),
         "flag": srv.get("flag", ""),
         "country": srv.get("country", ""),
@@ -1951,7 +1960,7 @@ function render(servers) {
     const avHtml = av ? '<span class="archvirt"' + (s.os ? "" : ' style="margin-left:0"') + '>' + esc(av) + '</span>' : "";
     return '<div class="card" data-id="' + s.id + '">' +
       '<div class="head"><span class="flag">' + flagHtml + '</span><span class="dot' + (s.online ? "" : " off") + '"></span>' +
-      '<span class="name">' + providerPrefix + esc(s.name) + '</span>' + oracleBadge + archBadge + regionBadge + '<span class="uptime">⏱ ' + fmtUptime(s.uptime_sec) + '</span><span class="grip">⋮⋮</span></div>' +
+      '<span class="name">' + providerPrefix + esc(s.name || (s.provider ? "" : s.id)) + '</span>' + oracleBadge + archBadge + regionBadge + '<span class="uptime">⏱ ' + fmtUptime(s.uptime_sec) + '</span><span class="grip">⋮⋮</span></div>' +
       ((s.os || av) ? '<div class="osline">' + osIcon(s.os) + esc(s.os) + avHtml + '</div>' : "") +
       ((tags || expTag || daysTag) ? '<div class="tags">' + tags + expTag + daysTag + '</div>' : "") +
       '<div class="row"><div class="lab"><span><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><g fill=\"#cea83c\"><rect x=\"5.9\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"5.9\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"0\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/></g><rect x=\"3.8\" y=\"3.8\" width=\"16.4\" height=\"16.4\" rx=\"2\" fill=\"#333e4d\"/><rect x=\"5.4\" y=\"5.4\" width=\"13.2\" height=\"1.8\" fill=\"#606f84\"/><rect x=\"7.8\" y=\"7.8\" width=\"8.4\" height=\"8.4\" fill=\"#70829a\"/><rect x=\"10\" y=\"10\" width=\"4\" height=\"4\" fill=\"#26313f\"/></svg>CPU (' + s.cores + 'C) ' + (esc(s.cpu_model || "")) + '</span><b>' + Number(s.cpu_pct).toFixed(1) + '%</b></div>' +
@@ -3208,7 +3217,7 @@ class Handler(BaseHTTPRequestHandler):
                 save_config(self.cfg)
             except Exception:
                 return self._send_json({"status": "error"}, 500)
-            db_add_event(server_id, "throttle", "🔓 手动解除了 %s 的限速/断流（到 %s 号重置前不再执行）" % (srv.get("name", server_id), nr.strftime("%m-%d")))
+            db_add_event(server_id, "throttle", "🔓 手动解除了 %s 的限速/断流（到 %s 号重置前不再执行）" % (server_display_name(srv), nr.strftime("%m-%d")))
             return self._send_json({"status": "ok"})
         if path == "/api/webhook/github":
             return self._handle_github_webhook()
@@ -3329,7 +3338,7 @@ def list_servers():
         if period_tz(s) == "utc":
             extra += " | UTC重置"
         print("%s | %s | 上限 %s GB | 计费 %s | 每月%s号重置%s" % (
-            s.get("id"), ((geo_view(s)["provider"] + " ") if geo_view(s)["provider"] and geo_view(s)["provider"].lower() not in str(s.get("name") or "").lower() else "") + str(s.get("name") or ""), s.get("quota_gb", 0),
+            s.get("id"), server_display_name(s), s.get("quota_gb", 0),
             s.get("net_mode", "tx"), s.get("reset_day", 1), extra))
 
 
@@ -3470,7 +3479,7 @@ def throttle_status(server_id=""):
         th = srv.get("throttle") or {}
         co = srv.get("cutoff") or {}
         print("%s（%s）：限速%s（触发 %s%%，限 %s Mbps），断流%s（触发 %s%%）；本月已用 %s%%，当前状态：%s" % (
-            srv.get("name", srv["id"]), srv["id"],
+            server_display_name(srv), srv["id"],
             "启用" if th.get("enabled") else "关闭", th.get("pct", 80), th.get("mbps", 5),
             "启用" if co.get("enabled") else "关闭", co.get("pct", 95),
             ins["pct"], {"none": "不限速", "limit": "限速中", "cutoff": "保底断流"}.get(ins["mode"], ins["mode"])))
@@ -3478,19 +3487,17 @@ def throttle_status(server_id=""):
 
 def set_name(server_id, name):
     name = (name or "").strip()
-    if not name:
-        print("名称不能为空")
-        return
+    # 名称可清空：首页只显示服务商（同步 CF 版 v20261221.11）
     if len(name) > 40:
         print("名称太长了（最多 40 个字）")
         return
     cfg = load_config()
     for s in cfg.get("servers", []):
         if s.get("id") == server_id:
-            old = s.get("name", server_id)
+            old = str(s.get("name") or "").strip()
             s["name"] = name
             save_config(cfg)
-            print("已改名：%s 从「%s」改成「%s」（只改了显示名字，id、Token、绑定都不动）" % (server_id, old, name))
+            print("已改名：%s 从「%s」改成「%s」（只改了显示名字，id、Token、绑定都不动）" % (server_id, old, name or "（空，只显示服务商）"))
             return
     print("找不到 id 为 %s 的服务器，现在有：" % server_id)
     list_servers()
@@ -3896,7 +3903,7 @@ def pair_approve(agent_id, server_id):
     conn.execute("DELETE FROM pairing WHERE agent_id=?", (agent_id,))
     conn.commit()
     conn.close()
-    db_add_event(server_id, "pair", "✅ 已绑定 Agent：%s（主机名 %s）绑定到 %s" % (agent_id[:8], row[0] or "?", srv.get("name", server_id)))
+    db_add_event(server_id, "pair", "✅ 已绑定 Agent：%s（主机名 %s）绑定到 %s" % (agent_id[:8], row[0] or "?", server_display_name(srv)))
     print("已批准：Agent %s 绑定到 %s，它下一次联系面板（60 秒内）会自动领到 Token 开始上报" % (agent_id[:8], server_id))
 
 
