@@ -54,25 +54,25 @@ if [ -n "$TOKEN" ]; then
 fi
 trap '[ -n "$AUTH_CFG" ] && rm -f "$AUTH_CFG"' EXIT
 TMPD="$(mktemp -d)"
-if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/panel.py" "$RAW_BASE/$REPO/$BRANCH/panel.py"; then
+if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/panel.py" "$RAW_BASE/$REPO/$BRANCH/panel.py?t=$(date +%s)"; then
   log "下载 panel.py 失败"
   write_status failed "下载 panel.py 失败"
   rm -rf "$TMPD"
   exit 1
 fi
-if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/agent.sh" "$RAW_BASE/$REPO/$BRANCH/agent.sh"; then
+if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/agent.sh" "$RAW_BASE/$REPO/$BRANCH/agent.sh?t=$(date +%s)"; then
   log "下载 agent.sh 失败"
   write_status failed "下载 agent.sh 失败"
   rm -rf "$TMPD"
   exit 1
 fi
-if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/setup.sh" "$RAW_BASE/$REPO/$BRANCH/setup.sh"; then
+if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/setup.sh" "$RAW_BASE/$REPO/$BRANCH/setup.sh?t=$(date +%s)"; then
   log "下载 setup.sh 失败"
   write_status failed "下载 setup.sh 失败"
   rm -rf "$TMPD"
   exit 1
 fi
-if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/updater.sh" "$RAW_BASE/$REPO/$BRANCH/updater.sh"; then
+if ! curl -fsSL -m 60 "${AUTH[@]}" -o "$TMPD/updater.sh" "$RAW_BASE/$REPO/$BRANCH/updater.sh?t=$(date +%s)"; then
   log "下载 updater.sh 失败"
   write_status failed "下载 updater.sh 失败"
   rm -rf "$TMPD"
