@@ -117,8 +117,17 @@ cp -f "$DIR/setup.sh" "$DIR/setup.sh.bak-$TS" 2>/dev/null
 cp -f "$TMPD/panel.py" "$DIR/panel.py"
 cp -f "$TMPD/agent.sh" "$DIR/agent.sh"
 cp -f "$TMPD/setup.sh" "$DIR/setup.sh"
-cp -f "$DIR/setup.sh" /usr/local/bin/vps 2>/dev/null
-chmod +x /usr/local/bin/vps 2>/dev/null || true
+cp -f "$DIR/setup.sh" /usr/local/bin/vps
+chmod +x /usr/local/bin/vps
+if [ "$(sha256sum /usr/local/bin/vps | cut -d' ' -f1)" != "$SETUP_SHA" ]; then
+  log "菜单命令 /usr/local/bin/vps 更新失败（校验不一致）"
+  write_status failed "菜单命令更新失败"
+  cp -f "$DIR/panel.py.bak-$TS" "$DIR/panel.py" 2>/dev/null
+  cp -f "$DIR/setup.sh.bak-$TS" "$DIR/setup.sh" 2>/dev/null
+  cp -f "$DIR/setup.sh.bak-$TS" /usr/local/bin/vps 2>/dev/null
+  systemctl restart vps-panel 2>/dev/null
+  exit 1
+fi
 cp -f "$TMPD/updater.sh" "$DIR/updater.sh.new" 2>/dev/null
 python3 - "$DIR/latest.json" "$AGENT_SHA" "$PANEL_SHA" "$SETUP_SHA" "$UPDATER_SHA" "$COMMIT" <<'PYEOF' 2>/dev/null
 import json, sys, time
