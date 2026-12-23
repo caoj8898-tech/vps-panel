@@ -509,6 +509,9 @@ def history_api(cfg, server_id, range_key):
         _e, _d, _day, _peak = _metric_stats(server_id, _col, from_ts)
         resources[_k] = {"evening": _round2(_e), "daytime": _round2(_d),
                          "day": _round2(_day), "peak": _round2(_peak)}
+    _cur = STATE.get(server_id, {}).get("payload", {})
+    resources["mem"].update(used=_cur.get("mem_used", 0), total=_cur.get("mem_total", 0))
+    resources["disk"].update(used=_cur.get("disk_used", 0), total=_cur.get("disk_total", 0))
     stats = {
         "online_pct": _round2(online_pct),
         "cpu_avg": _round2(row[2]),
@@ -553,6 +556,9 @@ def compare_api(cfg, metric, range_key):
             _e, _d, _day, _peak = _metric_stats(srv["id"], _col, from_ts)
             resources[_k] = {"evening": _round2(_e), "daytime": _round2(_d),
                              "day": _round2(_day), "peak": _round2(_peak)}
+        _cur = STATE.get(srv["id"], {}).get("payload", {})
+        resources["mem"].update(used=_cur.get("mem_used", 0), total=_cur.get("mem_total", 0))
+        resources["disk"].update(used=_cur.get("disk_used", 0), total=_cur.get("disk_total", 0))
         servers.append({
             "resources": resources,
             "id": srv["id"], "name": server_display_name(srv),
@@ -1730,10 +1736,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .ranktag.worst { color: #b3352a; background: #fdeceb; }
   .resgroup { padding: 8px 0 4px; border-bottom: 1px dashed #edf1f4; }
   .resgroup:last-child { border-bottom: none; }
-  .reshead { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-weight: 600; font-size: 13.5px; margin-bottom: 5px; }
+  .reshead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 8px; font-weight: 600; font-size: 13.5px; margin-bottom: 5px; }
   .reshead.sub { font-weight: 600; font-size: 13px; margin: 7px 0 3px; }
   .reshead .nm { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .resmeta { color: #8a97a5; font-weight: 400; font-size: 12px; white-space: nowrap; }
+  .rescur { color: #2f6fb2; font-weight: 600; font-size: 12.5px; white-space: nowrap; }
   .resrow { display: flex; align-items: center; gap: 8px; margin: 3px 0; font-size: 12.5px; }
   .reslab { width: 42px; flex: none; color: #8a97a5; }
   .restrack { flex: 1; height: 9px; border-radius: 5px; background: #edf1f4; overflow: hidden; }
@@ -2340,9 +2347,15 @@ function cmpLegendHTML(items) {
 function resPct(v) { return v === null || v === undefined ? "—" : Number(v).toFixed(1) + "%"; }
 function resBar(label, v, color, opacity) {
   var w = v === null || v === undefined ? 0 : Math.max(0, Math.min(100, Number(v)));
+  if (v !== null && v !== undefined && Number(v) >= 85) color = "#c93a2a";
+  else if (v !== null && v !== undefined && Number(v) >= 70) color = "#d98a1f";
   return '<div class="resrow"><span class="reslab">' + label + '</span>' +
     '<span class="restrack"><i style="width:' + w + '%;background:' + color + ';opacity:' + opacity + '"></i></span>' +
     '<b class="resval">' + resPct(v) + '</b></div>';
+}
+function resCur(st) {
+  if (!st || !st.total) return "";
+  return ' <span class="rescur">当前 ' + fmtBytes(st.used) + ' / ' + fmtBytes(st.total) + '</span>';
 }
 function resPair(st, color) {
   st = st || {};
@@ -2359,7 +2372,7 @@ function resourceDetailCard(d) {
     '<span class="note">只看占比，不排名 · 白天 08:00–18:00 / 晚高峰 20:00–23:00</span></div>' +
     items.map(function (it) {
       var st = r[it.k] || {};
-      return '<div class="resgroup"><div class="reshead"><span>' + it.name + '</span>' +
+      return '<div class="resgroup"><div class="reshead"><span>' + it.name + resCur(st) + '</span>' +
         '<span class="resmeta">全天平均 ' + resPct(st.day) + ' · 峰值 ' + resPct(st.peak) + '</span></div>' +
         resPair(st, it.color) + '</div>';
     }).join("") + '</div>';
@@ -2374,7 +2387,7 @@ function resourceCompareCard(servers) {
       return '<div class="resgroup"><div class="reshead"><span>' + it.name + '</span></div>' +
         (servers || []).map(function (s) {
           var st = (s.resources || {})[it.k] || {};
-          return '<div class="ressrv"><div class="reshead sub"><span class="nm"><span class="cdot" style="background:' + s.color + '"></span>' + esc(s.name) + '</span>' +
+          return '<div class="ressrv"><div class="reshead sub"><span class="nm"><span class="cdot" style="background:' + s.color + '"></span>' + esc(s.name) + resCur(st) + '</span>' +
             '<span class="resmeta">全天平均 ' + resPct(st.day) + ' · 峰值 ' + resPct(st.peak) + '</span></div>' +
             resPair(st, s.color) + '</div>';
         }).join("") + '</div>';
