@@ -582,6 +582,11 @@ def history_api(cfg, server_id, range_key):
         span_min = max(1.0, (now - max(from_ts, first_ts)) / 60.0)
         online_pct = min(100.0, cnt / span_min * 100)
     loss_avg = _loss_stats(server_id, from_ts)[2]
+    resources = {}
+    for _k, _col in (("cpu", "cpu_pct"), ("mem", "mem_pct"), ("disk", "disk_pct")):
+        _e, _d, _day, _peak = _metric_stats(server_id, _col, from_ts)
+        resources[_k] = {"evening": _round2(_e), "daytime": _round2(_d),
+                         "day": _round2(_day), "peak": _round2(_peak)}
     stats = {
         "online_pct": _round2(online_pct),
         "cpu_avg": _round2(row[2]),
@@ -595,7 +600,7 @@ def history_api(cfg, server_id, range_key):
     return {"id": server_id, "name": server_display_name(srv), "color": color,
             "os": srv.get("os", ""), "arch": srv.get("arch", ""), "virt": srv.get("virt", ""),
             "range": range_key, "bucket": bucket, "from": from_ts, "to": now,
-            "series": series, "stats": stats}
+            "series": series, "stats": stats, "resources": resources}
 
 
 COMPARE_METRICS = {"ping1": "ping1", "ping2": "ping2", "ping3": "ping3",
@@ -621,7 +626,13 @@ def compare_api(cfg, metric, range_key):
         else:
             series = _series(history_buckets(srv["id"], from_ts, bucket), col)
             evening, daytime, day_avg, peak = _metric_stats(srv["id"], col, from_ts)
+        resources = {}
+        for _k, _col in (("cpu", "cpu_pct"), ("mem", "mem_pct"), ("disk", "disk_pct")):
+            _e, _d, _day, _peak = _metric_stats(srv["id"], _col, from_ts)
+            resources[_k] = {"evening": _round2(_e), "daytime": _round2(_d),
+                             "day": _round2(_day), "peak": _round2(_peak)}
         servers.append({
+            "resources": resources,
             "id": srv["id"], "name": server_display_name(srv),
             "color": server_color(i), "series": series,
             "evening_avg": _round2(evening), "daytime_avg": _round2(daytime),
@@ -1795,6 +1806,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   }
   .ranktag.best { color: #1d9e5f; background: #e7f7ee; }
   .ranktag.worst { color: #b3352a; background: #fdeceb; }
+  .resgroup { padding: 8px 0 4px; border-bottom: 1px dashed #edf1f4; }
+  .resgroup:last-child { border-bottom: none; }
+  .reshead { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-weight: 600; font-size: 13.5px; margin-bottom: 5px; }
+  .reshead.sub { font-weight: 600; font-size: 13px; margin: 7px 0 3px; }
+  .reshead .nm { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .resmeta { color: #8a97a5; font-weight: 400; font-size: 12px; white-space: nowrap; }
+  .resrow { display: flex; align-items: center; gap: 8px; margin: 3px 0; font-size: 12.5px; }
+  .reslab { width: 42px; flex: none; color: #8a97a5; }
+  .restrack { flex: 1; height: 9px; border-radius: 5px; background: #edf1f4; overflow: hidden; }
+  .restrack i { display: block; height: 100%; border-radius: 5px; }
+  .resval { width: 52px; flex: none; text-align: right; font-variant-numeric: tabular-nums; }
   .cmpnote { font-size: 12.5px; color: #8a97a5; margin: 0 2px 12px; }
   @media (prefers-color-scheme: dark) {
     body { background: #000; color: #e5e5ea; }
@@ -1871,6 +1893,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .ranktable td { color: #e5e5ea; border-bottom-color: #2c2c2e; }
     .ranktag.best { color: #4ade80; background: #1c3a26; }
     .ranktag.worst { color: #ff8a80; background: #3d1f1c; }
+    .resgroup { border-bottom-color: #2c2c2e; }
+    .restrack { background: #2c2c2e; }
+    .resmeta, .reslab { color: #8e8e93; }
     .cmpnote { color: #8e8e93; }
   }
   .domstatus { font-size: 12px; margin: 0 2px 8px; }
@@ -2390,6 +2415,49 @@ function cmpLegendHTML(items) {
       '<b>' + (it.extra || "") + '</b>';
   }).join("") + '</div>';
 }
+function resPct(v) { return v === null || v === undefined ? "—" : Number(v).toFixed(1) + "%"; }
+function resBar(label, v, color, opacity) {
+  var w = v === null || v === undefined ? 0 : Math.max(0, Math.min(100, Number(v)));
+  return '<div class="resrow"><span class="reslab">' + label + '</span>' +
+    '<span class="restrack"><i style="width:' + w + '%;background:' + color + ';opacity:' + opacity + '"></i></span>' +
+    '<b class="resval">' + resPct(v) + '</b></div>';
+}
+function resPair(st, color) {
+  st = st || {};
+  return resBar("白天", st.daytime, color, 0.45) + resBar("晚高峰", st.evening, color, 1);
+}
+function resourceDetailCard(d) {
+  var r = d.resources || {};
+  var items = [
+    { k: "cpu", name: "CPU", color: "#3a7cc0" },
+    { k: "mem", name: "内存", color: "#1d9e5f" },
+    { k: "disk", name: "硬盘", color: "#e67e22" }
+  ];
+  return '<div class="chartcard"><div class="charthead"><span class="t">资源占用对比</span>' +
+    '<span class="note">只看占比，不排名 · 白天 08:00–18:00 / 晚高峰 20:00–23:00</span></div>' +
+    items.map(function (it) {
+      var st = r[it.k] || {};
+      return '<div class="resgroup"><div class="reshead"><span>' + it.name + '</span>' +
+        '<span class="resmeta">全天平均 ' + resPct(st.day) + ' · 峰值 ' + resPct(st.peak) + '</span></div>' +
+        resPair(st, it.color) + '</div>';
+    }).join("") + '</div>';
+}
+function resourceCompareCard(servers) {
+  var items = [
+    { k: "cpu", name: "CPU" }, { k: "mem", name: "内存" }, { k: "disk", name: "硬盘" }
+  ];
+  return '<div class="chartcard"><div class="charthead"><span class="t">资源占用对比</span>' +
+    '<span class="note">只看占比，不排名 · 白天 08:00–18:00 / 晚高峰 20:00–23:00</span></div>' +
+    items.map(function (it) {
+      return '<div class="resgroup"><div class="reshead"><span>' + it.name + '</span></div>' +
+        (servers || []).map(function (s) {
+          var st = (s.resources || {})[it.k] || {};
+          return '<div class="ressrv"><div class="reshead sub"><span class="nm"><span class="cdot" style="background:' + s.color + '"></span>' + esc(s.name) + '</span>' +
+            '<span class="resmeta">全天平均 ' + resPct(st.day) + ' · 峰值 ' + resPct(st.peak) + '</span></div>' +
+            resPair(st, s.color) + '</div>';
+        }).join("") + '</div>';
+    }).join("") + '</div>';
+}
 function openDetail(id) {
   detailId = id;
   showView("detail");
@@ -2449,7 +2517,7 @@ function renderDetail(d) {
     legendHTML([{ name: "上行", color: "#e67e22" }, { name: "下行", color: "#3a7cc0" }]) + netChart + '</div>' +
     '<div class="chartcard"><div class="charthead"><span class="t">三网延迟</span><span class="note">红色柱为平均丢包</span>' +
     '<span class="peak">平均丢包 <b>' + pct(st.loss_avg) + '</b></span></div>' +
-    legendHTML([{ name: "电信", color: "#3a7cc0" }, { name: "联通", color: "#e67e22" }, { name: "移动", color: "#1d9e5f" }]) + pingChart + '</div>';
+    legendHTML([{ name: "电信", color: "#3a7cc0" }, { name: "联通", color: "#e67e22" }, { name: "移动", color: "#1d9e5f" }]) + pingChart + '</div>' + resourceDetailCard(d);
 }
 function openCompare() {
   showView("compare");
@@ -2498,7 +2566,7 @@ function renderCompare(d) {
     '<div class="chartcard"><div class="charthead"><span class="t">' + def.label + '</span>' +
     '<span class="note">北京时间：白天 08:00–18:00 · 晚高峰 20:00–23:00</span></div>' + legend + chart + '</div>' +
     rankCard("排名（晚高峰 20:00–23:00 平均，越小越好）", "晚高峰", "evening_avg", d.ranking, "晚高峰最稳", "晚高峰最差") +
-    rankCard("排名（白天 08:00–18:00 平均，越小越好）", "白天", "daytime_avg", d.daytime_ranking || d.ranking, "白天最稳", "白天最差");
+    rankCard("排名（白天 08:00–18:00 平均，越小越好）", "白天", "daytime_avg", d.daytime_ranking || d.ranking, "白天最稳", "白天最差") + resourceCompareCard(d.servers);
 }
 document.getElementById("cmpBtn").addEventListener("click", openCompare);
 /* 手机左边缘右滑返回（跟手动画）：仅详情/对比页；横向锁定后才接管，
@@ -5929,7 +5997,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261223）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261223.1）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
