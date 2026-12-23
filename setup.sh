@@ -1812,8 +1812,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   }
   .ranktag.best { color: #1d9e5f; background: #e7f7ee; }
   .ranktag.worst { color: #b3352a; background: #fdeceb; }
-  .resgroup { padding: 8px 0 4px; border-bottom: 1px dashed #edf1f4; }
-  .resgroup:last-child { border-bottom: none; }
+  .resgroup { margin: 10px 0 0; padding: 10px 12px 8px; background: #f4f8fc; border: 1.5px solid #c9d8e6; border-radius: 10px; }
+  .resgroup > .reshead { margin: -10px -12px 8px; padding: 7px 12px; background: #e3edf7; border-bottom: 2px solid #b9cfe2; border-radius: 8px 8px 0 0; font-size: 14.5px; }
+  .ressrv { padding: 2px 0 6px; border-bottom: 1px dashed #c9d8e6; }
+  .ressrv:last-child { border-bottom: none; padding-bottom: 0; }
   .reshead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 8px; font-weight: 600; font-size: 13.5px; margin-bottom: 5px; }
   .reshead.sub { font-weight: 600; font-size: 13px; margin: 7px 0 3px; }
   .reshead .nm { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1900,7 +1902,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .ranktable td { color: #e5e5ea; border-bottom-color: #2c2c2e; }
     .ranktag.best { color: #4ade80; background: #1c3a26; }
     .ranktag.worst { color: #ff8a80; background: #3d1f1c; }
-    .resgroup { border-bottom-color: #2c2c2e; }
+    .resgroup { background: #24272c; border-color: #454b54; }
+    .resgroup > .reshead { background: #2e343c; border-bottom-color: #55606c; }
+    .ressrv { border-bottom-color: #454b54; }
     .restrack { background: #2c2c2e; }
     .resmeta, .reslab { color: #8e8e93; }
     .cmpnote { color: #8e8e93; }
@@ -6010,7 +6014,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261223.2）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261223.3）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
