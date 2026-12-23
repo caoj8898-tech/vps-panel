@@ -507,26 +507,27 @@ def _loss_buckets(server_id, from_ts, bucket):
 
 
 def _metric_stats(server_id, col, from_ts):
-    """返回 (晚高峰平均, 全天平均, 峰值)。晚高峰 = 北京时间 20:00–23:00，
-    显式 UTC+8 换算，不受面板机时区影响。"""
+    """返回 (晚高峰平均, 白天平均, 全天平均, 峰值)。晚高峰 = 北京时间
+    20:00–23:00，白天 = 北京时间 08:00–18:00，显式 UTC+8 换算。"""
     conn = db()
     row = conn.execute(
         "SELECT AVG(%s), MAX(%s), "
-        "AVG(CASE WHEN ((ts+28800)/3600)%%24 >= 20 AND ((ts+28800)/3600)%%24 < 23 THEN %s END) "
-        "FROM history WHERE server_id=? AND ts>=?" % (col, col, col),
+        "AVG(CASE WHEN ((ts+28800)/3600)%%24 >= 20 AND ((ts+28800)/3600)%%24 < 23 THEN %s END), "
+        "AVG(CASE WHEN ((ts+28800)/3600)%%24 >= 8 AND ((ts+28800)/3600)%%24 < 18 THEN %s END) "
+        "FROM history WHERE server_id=? AND ts>=?" % (col, col, col, col),
         (server_id, from_ts)).fetchone()
     conn.close()
-    return row[2], row[0], row[1]
+    return row[2], row[3], row[0], row[1]
 
 
 def _loss_stats(server_id, from_ts):
-    """平均丢包的 (晚高峰平均, 全天平均, 峰值)，晚高峰同样按北京时间。"""
+    """平均丢包的 (晚高峰平均, 白天平均, 全天平均, 峰值)，时段按北京时间。"""
     conn = db()
     rows = conn.execute(
         "SELECT ts, loss1, loss2, loss3 FROM history WHERE server_id=? AND ts>=?",
         (server_id, from_ts)).fetchall()
     conn.close()
-    all_vals, evening_vals, peak = [], [], None
+    all_vals, evening_vals, daytime_vals, peak = [], [], [], None
     for ts, l1, l2, l3 in rows:
         v = _loss_value(l1, l2, l3)
         if v is None:
@@ -536,9 +537,12 @@ def _loss_stats(server_id, from_ts):
             peak = v
         if 20 <= ((ts + 28800) // 3600) % 24 < 23:
             evening_vals.append(v)
+        if 8 <= ((ts + 28800) // 3600) % 24 < 18:
+            daytime_vals.append(v)
     day_avg = sum(all_vals) / len(all_vals) if all_vals else None
     evening = sum(evening_vals) / len(evening_vals) if evening_vals else None
-    return evening, day_avg, peak
+    daytime = sum(daytime_vals) / len(daytime_vals) if daytime_vals else None
+    return evening, daytime, day_avg, peak
 
 
 def history_api(cfg, server_id, range_key):
@@ -577,7 +581,7 @@ def history_api(cfg, server_id, range_key):
         # 在线率按“有数据以来的时长”算：刚升级时 30 天图不会因为没历史显得全是离线
         span_min = max(1.0, (now - max(from_ts, first_ts)) / 60.0)
         online_pct = min(100.0, cnt / span_min * 100)
-    loss_avg = _loss_stats(server_id, from_ts)[1]
+    loss_avg = _loss_stats(server_id, from_ts)[2]
     stats = {
         "online_pct": _round2(online_pct),
         "cpu_avg": _round2(row[2]),
@@ -600,7 +604,7 @@ COMPARE_METRICS = {"ping1": "ping1", "ping2": "ping2", "ping3": "ping3",
 
 
 def compare_api(cfg, metric, range_key):
-    """全部对比数据：每台一条分桶序列 + 晚高峰平均/全天平均/峰值 + 按晚高峰排的名次。"""
+    """全部对比数据：每台一条分桶序列 + 晚高峰/白天/全天平均/峰值 + 两个时段各自排名。"""
     if metric != "loss" and metric not in COMPARE_METRICS:
         metric = "ping1"
     if range_key not in HIST_RANGES:
@@ -613,22 +617,28 @@ def compare_api(cfg, metric, range_key):
     for i, srv in enumerate(cfg.get("servers", [])):
         if metric == "loss":
             series = _loss_buckets(srv["id"], from_ts, bucket)
-            evening, day_avg, peak = _loss_stats(srv["id"], from_ts)
+            evening, daytime, day_avg, peak = _loss_stats(srv["id"], from_ts)
         else:
             series = _series(history_buckets(srv["id"], from_ts, bucket), col)
-            evening, day_avg, peak = _metric_stats(srv["id"], col, from_ts)
+            evening, daytime, day_avg, peak = _metric_stats(srv["id"], col, from_ts)
         servers.append({
             "id": srv["id"], "name": server_display_name(srv),
             "color": server_color(i), "series": series,
-            "evening_avg": _round2(evening), "day_avg": _round2(day_avg),
+            "evening_avg": _round2(evening), "daytime_avg": _round2(daytime),
+            "day_avg": _round2(day_avg),
             "peak": _round2(peak),
         })
     ranking = [s["id"] for s in sorted(
         servers,
         key=lambda s: (s["evening_avg"] is None,
                        s["evening_avg"] if s["evening_avg"] is not None else 0))]
+    daytime_ranking = [s["id"] for s in sorted(
+        servers,
+        key=lambda s: (s["daytime_avg"] is None,
+                       s["daytime_avg"] if s["daytime_avg"] is not None else 0))]
     return {"metric": metric, "range": range_key, "bucket": bucket,
-            "from": from_ts, "to": now, "servers": servers, "ranking": ranking}
+            "from": from_ts, "to": now, "servers": servers, "ranking": ranking,
+            "daytime_ranking": daytime_ranking}
 
 
 # ---------- 告警推送 ----------
@@ -2464,16 +2474,20 @@ function renderCompare(d) {
   }));
   var byId = {};
   d.servers.forEach(function (s) { byId[s.id] = s; });
-  var rows = d.ranking.map(function (id, i) {
-    var s = byId[id];
-    var tag = "";
-    if (d.ranking.length >= 2 && s.evening_avg !== null && s.evening_avg !== undefined) {
-      if (i === 0) tag = '<span class="ranktag best">晚高峰最稳</span>';
-      else if (i === d.ranking.length - 1) tag = '<span class="ranktag worst">晚高峰最差</span>';
-    }
-    return '<tr><td><div class="rankname"><span class="nm"><span class="cdot" style="background:' + s.color + '"></span><span class="nmt">' + esc(s.name) + '</span></span>' + tag + '</div></td>' +
-      '<td>' + (def.tfmt || def.fmt)(s.evening_avg) + '</td><td>' + (def.tfmt || def.fmt)(s.day_avg) + '</td><td>' + (def.tfmt || def.fmt)(s.peak) + '</td></tr>';
-  }).join("");
+  function rankCard(title, colLabel, field, ranking, bestTag, worstTag) {
+    var rows = (ranking || []).map(function (id, i) {
+      var s = byId[id]; if (!s) return "";
+      var tag = "";
+      if (ranking.length >= 2 && s[field] !== null && s[field] !== undefined) {
+        if (i === 0) tag = '<span class="ranktag best">' + bestTag + '</span>';
+        else if (i === ranking.length - 1) tag = '<span class="ranktag worst">' + worstTag + '</span>';
+      }
+      return '<tr><td><div class="rankname"><span class="nm"><span class="cdot" style="background:' + s.color + '"></span><span class="nmt">' + esc(s.name) + '</span></span>' + tag + '</div></td>' +
+        '<td>' + (def.tfmt || def.fmt)(s[field]) + '</td><td>' + (def.tfmt || def.fmt)(s.day_avg) + '</td><td>' + (def.tfmt || def.fmt)(s.peak) + '</td></tr>';
+    }).join("");
+    return '<div class="chartcard"><div class="charthead"><span class="t">' + title + '</span></div>' +
+      '<table class="ranktable"><tr><th>服务器</th><th><span class="hwrap">' + colLabel + '</span><span class="hwrap">平均</span></th><th><span class="hwrap">全天</span><span class="hwrap">平均</span></th><th>峰值</th></tr>' + rows + '</table></div>';
+  }
   var note = (cmpMetric === "cpu" || cmpMetric === "tx_speed" || cmpMetric === "rx_speed")
     ? '<div class="cmpnote">这个指标比的是谁当时忙，不是性能。</div>' : "";
   document.getElementById("viewCompare").innerHTML =
@@ -2482,9 +2496,9 @@ function renderCompare(d) {
     segHTML(CMP_METRICS, cmpMetric, "setCmpMetric") +
     segHTML(RANGES, cmpRange, "setCmpRange", "rangeseg") + '</div>' + note +
     '<div class="chartcard"><div class="charthead"><span class="t">' + def.label + '</span>' +
-    '<span class="note">晚高峰为北京时间 20:00–23:00</span></div>' + legend + chart + '</div>' +
-    '<div class="chartcard"><div class="charthead"><span class="t">排名（按晚高峰平均，越小越好）</span></div>' +
-    '<table class="ranktable"><tr><th>服务器</th><th><span class="hwrap">晚高峰</span><span class="hwrap">平均</span></th><th><span class="hwrap">全天</span><span class="hwrap">平均</span></th><th>峰值</th></tr>' + rows + '</table></div>';
+    '<span class="note">北京时间：白天 08:00–18:00 · 晚高峰 20:00–23:00</span></div>' + legend + chart + '</div>' +
+    rankCard("排名（晚高峰 20:00–23:00 平均，越小越好）", "晚高峰", "evening_avg", d.ranking, "晚高峰最稳", "晚高峰最差") +
+    rankCard("排名（白天 08:00–18:00 平均，越小越好）", "白天", "daytime_avg", d.daytime_ranking || d.ranking, "白天最稳", "白天最差");
 }
 document.getElementById("cmpBtn").addEventListener("click", openCompare);
 /* 手机左边缘右滑返回（跟手动画）：仅详情/对比页；横向锁定后才接管，
@@ -5915,7 +5929,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261222.4）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261223）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
