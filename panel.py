@@ -2373,7 +2373,7 @@ function resourceDetailCard(d) {
     { k: "disk", name: "硬盘", color: "#e67e22" }
   ];
   return '<div class="chartcard"><div class="charthead"><span class="t">资源占用对比</span>' +
-    '<span class="note">只看占比，不排名 · 白天 08:00–18:00 / 晚高峰 20:00–23:00</span></div>' +
+    '<span class="note">白天 08:00–18:00 / 晚高峰 20:00–23:00</span></div>' +
     items.map(function (it) {
       var st = r[it.k] || {};
       return '<div class="resgroup"><div class="reshead"><span>' + it.name + resCur(st) + '</span>' +
@@ -2386,7 +2386,7 @@ function resourceCompareCard(servers) {
     { k: "cpu", name: "CPU" }, { k: "mem", name: "内存" }, { k: "disk", name: "硬盘" }
   ];
   return '<div class="chartcard"><div class="charthead"><span class="t">资源占用对比</span>' +
-    '<span class="note">只看占比，不排名 · 白天 08:00–18:00 / 晚高峰 20:00–23:00</span></div>' +
+    '<span class="note">白天 08:00–18:00 / 晚高峰 20:00–23:00</span></div>' +
     items.map(function (it) {
       return '<div class="resgroup"><div class="reshead"><span>' + it.name + '</span></div>' +
         (servers || []).map(function (s) {
