@@ -559,9 +559,11 @@ def compare_api(cfg, metric, range_key):
         _cur = STATE.get(srv["id"], {}).get("payload", {})
         resources["mem"].update(used=_cur.get("mem_used", 0), total=_cur.get("mem_total", 0))
         resources["disk"].update(used=_cur.get("disk_used", 0), total=_cur.get("disk_total", 0))
+        _geo = geo_view(srv)
         servers.append({
             "resources": resources,
             "id": srv["id"], "name": server_display_name(srv),
+            "region_zh": _geo["region_zh"], "region_en": _geo["region_en"],
             "color": server_color(i), "series": series,
             "evening_avg": _round2(evening), "daytime_avg": _round2(daytime),
             "day_avg": _round2(day_avg),
@@ -1873,6 +1875,47 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .domcard input[type="text"], .domcard input[type="number"], .domcard input[type="date"] { background: #2c2c2e; border-color: #444; color: #f2f2f7; }
     .domcard button.ghost { background: #2c2c2e; }
   }
+
+  /* 全部对比：选择服务器（苹果风底部弹出勾选菜单） */
+  .cmpselbtn { margin-left: auto; flex: none; font-size: 13px; font-weight: 600; color: #fff; background: #007aff; border: 0; border-radius: 999px; padding: 6px 14px; cursor: pointer; white-space: nowrap; }
+  @media (min-width: 521px) { .topbar .cmpselbtn { order: 3; } }
+  .sheetwrap { display: none; position: fixed; inset: 0; z-index: 60; }
+  .sheetwrap.show { display: block; }
+  .sheetmask { position: absolute; inset: 0; background: rgba(0,0,0,.35); opacity: 0; transition: opacity .3s; }
+  .sheetwrap.show .sheetmask { opacity: 1; }
+  .sheet { position: absolute; left: 0; right: 0; bottom: 0; max-width: 560px; margin: 0 auto; background: #f2f2f7; border-radius: 20px 20px 0 0; padding: 8px 16px calc(16px + env(safe-area-inset-bottom)); box-shadow: 0 -8px 32px rgba(0,0,0,.22); transform: translateY(105%); transition: transform .34s cubic-bezier(.32,.72,.35,1); }
+  .sheetwrap.show .sheet { transform: translateY(0); }
+  .sheethandle { width: 38px; height: 5px; border-radius: 3px; background: #c7c7cc; margin: 2px auto 10px; }
+  .sheethead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; touch-action: none; }
+  .sheettitle { font-size: 17px; font-weight: 700; color: #1f2937; }
+  .sheettools { display: flex; gap: 16px; }
+  .sheettools button { border: 0; background: none; color: #007aff; font-size: 14px; padding: 4px 0; cursor: pointer; }
+  .sheetsearch { display: flex; align-items: center; gap: 7px; background: #e3e3e8; border-radius: 999px; padding: 8px 14px; margin-bottom: 12px; color: #8e8e93; }
+  .sheetsearch input { flex: 1; min-width: 0; border: 0; background: transparent; outline: none; font-size: 15px; color: #1f2937; padding: 0; }
+  .sheetsearch input::placeholder { color: #8e8e93; }
+  .sheetlist { max-height: 46vh; overflow-y: auto; -webkit-overflow-scrolling: touch; background: #fff; border-radius: 14px; }
+  .sheetrow { display: flex; align-items: center; gap: 11px; width: 100%; text-align: left; border: 0; border-bottom: 1px solid #e5e5ea; background: none; padding: 13px 14px; cursor: pointer; font: inherit; }
+  .sheetrow:last-child { border-bottom: 0; }
+  .sheetrow .nm { flex: 1; min-width: 0; }
+  .sheetrow .sn { display: block; font-size: 15px; font-weight: 600; color: #1f2937; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sheetrow .sr { display: block; font-size: 12.5px; color: #8e8e93; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sheetcheck { flex: none; width: 24px; text-align: center; font-size: 19px; font-weight: 700; color: #007aff; visibility: hidden; }
+  .sheetrow.on .sheetcheck { visibility: visible; }
+  .sheetempty { text-align: center; color: #8e8e93; font-size: 13.5px; padding: 26px 0; }
+  .sheethint { text-align: center; color: #8e8e93; font-size: 12.5px; min-height: 18px; margin-top: 9px; }
+  .sheetdone { width: 100%; border: 0; border-radius: 14px; background: #007aff; color: #fff; font-size: 16px; font-weight: 600; padding: 14px; margin-top: 6px; cursor: pointer; }
+  .sheetdone:disabled { background: #c7c7cc; cursor: default; }
+  @media (prefers-color-scheme: dark) {
+    .sheet { background: #1c1c1e; }
+    .sheethandle { background: #48484a; }
+    .sheettitle { color: #fff; }
+    .sheetsearch { background: #2c2c2e; }
+    .sheetsearch input { color: #fff; }
+    .sheetlist { background: #2c2c2e; }
+    .sheetrow { border-bottom-color: #38383a; }
+    .sheetrow .sn { color: #fff; }
+    .sheetdone:disabled { background: #48484a; color: #8e8e93; }
+  }
 </style>
 </head>
 <body>
@@ -1898,6 +1941,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </div>
 <div id="viewDetail" class="view"></div>
 <div id="viewCompare" class="view"></div>
+<div id="cmpSheetWrap" class="sheetwrap" aria-hidden="true">
+<div class="sheetmask" onclick="closeCmpSheet()"></div>
+<div class="sheet" id="cmpSheet" role="dialog" aria-label="选择要对比的服务器">
+<div class="sheethandle"></div>
+<div class="sheethead" id="cmpSheetHead"><span class="sheettitle">选择服务器</span><span class="sheettools"><button type="button" onclick="cmpSheetAll()">全选</button><button type="button" onclick="cmpSheetClear()">清空</button></span></div>
+<div class="sheetsearch"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.8-3.8"></path></svg><input id="cmpSheetSearch" type="search" placeholder="搜索服务器或地区" oninput="cmpSheetSearch(this.value)"></div>
+<div class="sheetlist" id="cmpSheetList"></div>
+<div class="sheethint" id="cmpSheetHint"></div>
+<button type="button" class="sheetdone" id="cmpSheetDone" onclick="applyCmpSheet()">完成</button>
+</div>
+</div>
+
 <script>
 function fmtBytes(n, dec) {
   if (n === null || n === undefined) return "-";
@@ -2471,16 +2526,112 @@ function loadCompare() {
     .then(function (d) { if (!swipeBusy && curView === "compare" && d && d.servers) renderCompare(d); })
     .catch(function () { if (!swipeBusy) box.innerHTML = '<div class="topbar"><button class="backbtn" onclick="showView(\'home\')">‹ 返回</button></div><div class="empty">加载失败，检查网络后重试</div>'; });
 }
+
+/* 全部对比勾选服务器：默认全选（记的是「取消勾选」的名单，
+   所以新加的机器自动在对比里）；选择记在本机浏览器，下次打开保持。
+   勾选同时作用于曲线图、晚高峰/白天排名和资源占用对比，颜色固定不变。 */
+var cmpExcluded = [];
+try { var _ce = JSON.parse(localStorage.getItem("cmp_excluded_servers") || "[]"); if (Array.isArray(_ce)) cmpExcluded = _ce; } catch (e) {}
+var cmpLastData = null, cmpSheetTemp = null, cmpSheetQuery = "";
+function cmpSelectedServers(d) {
+  var sel = (d.servers || []).filter(function (s) { return cmpExcluded.indexOf(s.id) < 0; });
+  return sel.length ? sel : (d.servers || []).slice(0, 1);
+}
+function cmpRegionText(s) {
+  return [s.region_zh, s.region_en].filter(Boolean).filter(function (x, i, a) { return a.indexOf(x) === i; }).join(" · ");
+}
+function openCmpSheet() {
+  if (!cmpLastData || !cmpLastData.servers || !cmpLastData.servers.length) return;
+  cmpSheetTemp = cmpSelectedServers(cmpLastData).map(function (s) { return s.id; });
+  cmpSheetQuery = "";
+  var inp = document.getElementById("cmpSheetSearch"); if (inp) inp.value = "";
+  renderCmpSheet();
+  var wrap = document.getElementById("cmpSheetWrap");
+  wrap.classList.add("show"); wrap.setAttribute("aria-hidden", "false");
+  document.body.style.overflow = "hidden";
+}
+function closeCmpSheet() {
+  var wrap = document.getElementById("cmpSheetWrap");
+  wrap.classList.remove("show"); wrap.setAttribute("aria-hidden", "true");
+  document.body.style.overflow = "";
+  var sheet = document.getElementById("cmpSheet"); if (sheet) sheet.style.transform = "";
+}
+function renderCmpSheet() {
+  if (!cmpLastData || cmpSheetTemp === null) return;
+  var q = cmpSheetQuery.trim().toLowerCase();
+  var rows = cmpLastData.servers.filter(function (s) {
+    if (!q) return true;
+    return (s.name + " " + cmpRegionText(s) + " " + s.id).toLowerCase().indexOf(q) >= 0;
+  }).map(function (s) {
+    var on = cmpSheetTemp.indexOf(s.id) >= 0;
+    var region = cmpRegionText(s);
+    return '<button type="button" class="sheetrow' + (on ? " on" : "") + '" data-id="' + esc(s.id) + '" onclick="toggleCmpSheet(this.getAttribute(\'data-id\'))">' +
+      '<span class="cdot" style="background:' + s.color + '"></span>' +
+      '<span class="nm"><span class="sn">' + esc(s.name) + '</span>' +
+      (region ? '<span class="sr">' + esc(region) + '</span>' : "") + '</span>' +
+      '<span class="sheetcheck">✓</span></button>';
+  }).join("");
+  document.getElementById("cmpSheetList").innerHTML = rows || '<div class="sheetempty">没有找到服务器</div>';
+  var n = cmpSheetTemp.length;
+  var done = document.getElementById("cmpSheetDone");
+  done.textContent = "完成（" + n + " 台）";
+  done.disabled = n < 1;
+  document.getElementById("cmpSheetHint").textContent = n < 1 ? "至少选 1 台" : "";
+}
+function toggleCmpSheet(id) {
+  if (cmpSheetTemp === null) return;
+  var i = cmpSheetTemp.indexOf(id);
+  if (i >= 0) cmpSheetTemp.splice(i, 1); else cmpSheetTemp.push(id);
+  renderCmpSheet();
+}
+function cmpSheetAll() { if (cmpLastData) { cmpSheetTemp = cmpLastData.servers.map(function (s) { return s.id; }); renderCmpSheet(); } }
+function cmpSheetClear() { cmpSheetTemp = []; renderCmpSheet(); }
+function cmpSheetSearch(v) { cmpSheetQuery = String(v || ""); renderCmpSheet(); }
+function applyCmpSheet() {
+  if (!cmpLastData || !cmpSheetTemp || cmpSheetTemp.length < 1) return;
+  cmpExcluded = cmpLastData.servers.map(function (s) { return s.id; })
+    .filter(function (id) { return cmpSheetTemp.indexOf(id) < 0; });
+  try { localStorage.setItem("cmp_excluded_servers", JSON.stringify(cmpExcluded)); } catch (e) {}
+  closeCmpSheet();
+  renderCompare(cmpLastData);
+}
+document.addEventListener("keydown", function (e) {
+  if (e.key === "Escape" && document.getElementById("cmpSheetWrap").classList.contains("show")) closeCmpSheet();
+});
+/* 底部菜单下拉关闭：按住标题/拖动条往下拉，超过一小段松手关闭 */
+(function () {
+  var head = document.getElementById("cmpSheetHead"), sheet = document.getElementById("cmpSheet");
+  if (!head || !sheet) return;
+  var startY = null, dy = 0;
+  head.addEventListener("touchstart", function (e) { startY = e.touches[0].clientY; dy = 0; sheet.style.transition = "none"; }, { passive: true });
+  head.addEventListener("touchmove", function (e) {
+    if (startY === null) return;
+    dy = Math.max(0, e.touches[0].clientY - startY);
+    sheet.style.transform = "translateY(" + dy + "px)";
+  }, { passive: true });
+  function end() {
+    if (startY === null) return;
+    startY = null; sheet.style.transition = "";
+    if (dy > 70) closeCmpSheet(); else sheet.style.transform = "";
+    dy = 0;
+  }
+  head.addEventListener("touchend", end, { passive: true });
+  head.addEventListener("touchcancel", end, { passive: true });
+})();
 function renderCompare(d) {
+  cmpLastData = d;
   var def = cmpMetricDef();
-  var chart = lineChart(d.servers.map(function (s) {
+  var selServers = cmpSelectedServers(d);
+  var selIds = {};
+  selServers.forEach(function (s) { selIds[s.id] = true; });
+  var chart = lineChart(selServers.map(function (s) {
     return { name: s.name, color: s.color, points: s.series };
   }), { from: d.from, to: d.to, bucket: d.bucket, range: d.range, height: 220, yFmt: def.yfmt });
-  var legend = cmpLegendHTML(d.servers.map(function (s) {
+  var legend = cmpLegendHTML(selServers.map(function (s) {
     return { name: s.name, color: s.color, extra: "平均 " + def.fmt(s.day_avg) };
   }));
   var byId = {};
-  d.servers.forEach(function (s) { byId[s.id] = s; });
+  selServers.forEach(function (s) { byId[s.id] = s; });
   function rankCard(title, colLabel, field, ranking, bestTag, worstTag) {
     var rows = (ranking || []).map(function (id, i) {
       var s = byId[id]; if (!s) return "";
@@ -2500,12 +2651,13 @@ function renderCompare(d) {
   document.getElementById("viewCompare").innerHTML =
     '<div class="topbar"><button class="backbtn" onclick="showView(\'home\')">‹ 返回</button>' +
     '<span class="viewtitle">全部对比</span>' +
+    '<button type="button" class="cmpselbtn" onclick="openCmpSheet()">已选 ' + selServers.length + ' 台</button>' +
     segHTML(CMP_METRICS, cmpMetric, "setCmpMetric") +
     segHTML(RANGES, cmpRange, "setCmpRange", "rangeseg") + '</div>' + note +
     '<div class="chartcard"><div class="charthead"><span class="t">' + def.label + '</span>' +
     '<span class="note">北京时间：白天 08:00–18:00 · 晚高峰 20:00–23:00</span></div>' + legend + chart + '</div>' +
-    rankCard("排名（晚高峰 20:00–23:00 平均，越小越好）", "晚高峰", "evening_avg", d.ranking, "晚高峰最稳", "晚高峰最差") +
-    rankCard("排名（白天 08:00–18:00 平均，越小越好）", "白天", "daytime_avg", d.daytime_ranking || d.ranking, "白天最稳", "白天最差") + resourceCompareCard(d.servers);
+    rankCard("排名（晚高峰 20:00–23:00 平均，越小越好）", "晚高峰", "evening_avg", (d.ranking || []).filter(function (id) { return selIds[id]; }), "晚高峰最稳", "晚高峰最差") +
+    rankCard("排名（白天 08:00–18:00 平均，越小越好）", "白天", "daytime_avg", (d.daytime_ranking || d.ranking || []).filter(function (id) { return selIds[id]; }), "白天最稳", "白天最差") + resourceCompareCard(selServers);
 }
 document.getElementById("cmpBtn").addEventListener("click", openCompare);
 /* 手机左边缘右滑返回（跟手动画）：仅详情/对比页；横向锁定后才接管，
