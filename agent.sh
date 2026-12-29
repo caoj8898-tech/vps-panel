@@ -318,7 +318,7 @@ vnstat_month() {
   command -v vnstat >/dev/null 2>&1 || return
   command -v python3 >/dev/null 2>&1 || return
   local out
-  out=$(vnstat --json m -i "$iface" 2>/dev/null | python3 -c 'import sys,json,datetime; d=json.load(sys.stdin); t=datetime.date.today(); ms=d["interfaces"][0]["traffic"]["months"]; m=[x for x in ms if x["date"]["year"]==t.year and x["date"]["month"]==t.month]; print(str(m[0]["rx"])+" "+str(m[0]["tx"])) if m else print("")' 2>/dev/null)
+  out=$(vnstat --json m -i "$iface" 2>/dev/null | python3 -c 'import sys,json,datetime; d=json.load(sys.stdin); t=datetime.date.today(); tr=d["interfaces"][0]["traffic"]; ms=tr.get("month") or tr.get("months") or []; m=[x for x in ms if x["date"]["year"]==t.year and x["date"]["month"]==t.month]; print(str(m[0]["rx"])+" "+str(m[0]["tx"])) if m else print("")' 2>/dev/null)
   test -n "$out" && printf '%s' "$out"
 }
 

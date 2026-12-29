@@ -34,13 +34,47 @@ UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
 LOCK = threading.Lock()
 STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
 
+# 流量按 GiB（1024 进制）和商家口径一致统计，显示仍写 GB/TB。
+# 2026-12-29 前建档的配额是十进制 TB 口径（1000/2000/4000/10000 指
+# 1/2/4/10 TB），首次读到时一次性换成 1024/2048/4096/10240 并打
+# quota_unit="gib" 标记；之后有意填的 2000 就保持 2000 GiB，不再换。
+GIB = 1024 ** 3
+
+
+def migrate_legacy_quota(srv):
+    if not isinstance(srv, dict):
+        return srv
+    if srv.get("quota_unit") != "gib":
+        try:
+            q = float(srv.get("quota_gb", 0) or 0)
+        except (TypeError, ValueError):
+            q = 0
+        if q > 0 and q % 1000 == 0:
+            q = q / 1000 * 1024
+            srv["quota_gb"] = int(q) if q == int(q) else q
+        srv["quota_unit"] = "gib"
+    return srv
+
+
+def quota_bytes(srv):
+    srv = migrate_legacy_quota(dict(srv or {}))
+    try:
+        return float(srv.get("quota_gb", 0) or 0) * GIB
+    except (TypeError, ValueError):
+        return 0
+
 
 def load_config():
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)
+        cfg = json.load(f)
+    for srv in cfg.get("servers", []) or []:
+        migrate_legacy_quota(srv)
+    return cfg
 
 
 def save_config(cfg):
+    for srv in cfg.get("servers", []) or []:
+        migrate_legacy_quota(srv)
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     _harden_config_file()
@@ -100,7 +134,8 @@ def _migrate_period_tz(cfg):
     """一次性迁移（20261215.1）：Oracle 的流量重置周期改按 UTC 计算，对齐官方
     Always Free 出站流量的 UTC 自然月；其他服务器保持面板主机本地时间不变。
     识别顺序：id/名称含 oracle 或甲骨文；找不到时退而用唯一一台
-    reset_day=1 且配额 10000GB 的服务器。已显式设置 period_tz 的不覆盖。
+    reset_day=1 且配额 10000/10240GB 的服务器（旧十进制口径和新 GiB 口径都认）。
+    已显式设置 period_tz 的不覆盖。
     幂等：迁移标记写入 config 后不再重复执行；不清理流量历史/累计。"""
     if cfg.get("period_tz_migrated_20261215"):
         return
@@ -115,7 +150,7 @@ def _migrate_period_tz(cfg):
     if not matched:
         fallback = [srv for srv in servers
                     if int(srv.get("reset_day", 1) or 1) == 1
-                    and float(srv.get("quota_gb", 0) or 0) == 10000]
+                    and float(srv.get("quota_gb", 0) or 0) in (10000, 10240)]
         if len(fallback) == 1:
             matched = fallback
     for srv in matched:
@@ -590,6 +625,17 @@ def fmt_gb(n):
     return "%.2f GB" % (n / (1000 ** 3))
 
 
+def fmt_traffic_gb(n):
+    """流量专用格式化：后台 GiB 统计，标签仍写 GB/TB（和商家页面一致）。
+    内存/磁盘仍用 fmt_gb / 前端 fmtBytes，原样不动。"""
+    n = float(n)
+    if n < 10 * 1024 * 1024:
+        return "%.1f MB" % (n / (1024 ** 2))
+    if n >= 1024 ** 4:
+        return "%.2f TB" % (n / (1024 ** 4))
+    return "%.2f GB" % (n / GIB)
+
+
 def alert_sent(key):
     conn = db()
     row = conn.execute("SELECT 1 FROM sent_alerts WHERE key=?", (key,)).fetchone()
@@ -652,6 +698,17 @@ def monthly_used(srv, pkey, mrx, mtx):
     return used
 
 
+def official_calibration_offset(srv, pkey, mrx, mtx, official_gb):
+    """官方已用校准：只存和面板自身累计（含 vnStat 基线）的差值，
+    保存当下月流量对齐商家数字，之后继续累计；再校准替换差值不叠加，
+    下个周期 used_offset_period 对不上自动失效。"""
+    base_srv = dict(srv)
+    base_srv["used_offset"] = 0
+    base_srv["used_offset_period"] = ""
+    base = monthly_used(base_srv, pkey, mrx, mtx)
+    return int(round(float(official_gb) * GIB)) - base
+
+
 def check_alerts(cfg):
     alerts = cfg.get("alerts", {})
     if not alerts.get("enabled", True):
@@ -664,7 +721,7 @@ def check_alerts(cfg):
         sid = srv["id"]
         name = server_display_name(srv)
         # 流量阈值：每个阈值每个周期只发一次
-        quota = float(srv.get("quota_gb", 0)) * (1000 ** 3)
+        quota = quota_bytes(srv)
         if quota > 0:
             pkey = period_key(srv, now)
             mrx, mtx = db_get_monthly(sid, pkey)
@@ -673,7 +730,7 @@ def check_alerts(cfg):
             for th in thresholds:
                 key = "traffic:%s:%s:%s" % (sid, pkey, th)
                 if pct >= float(th) and not alert_sent(key):
-                    msg = "⚠️ 流量告警：%s 本周期已用 %.1f%%（%s / %s），达到 %s%% 阈值" % (name, pct, fmt_gb(used), fmt_gb(quota), th)
+                    msg = "⚠️ 流量告警：%s 本周期已用 %.1f%%（%s / %s），达到 %s%% 阈值" % (name, pct, fmt_traffic_gb(used), fmt_traffic_gb(quota), th)
                     notify(cfg, msg)
                     mark_alert(key)
                     db_add_event(sid, "traffic", msg)
@@ -1174,6 +1231,16 @@ def handle_report(srv, payload, cfg=None):
                 if (str(srv.get("vnstat_period", "")) != pkey_v
                         or abs(int(srv.get("vnstat_rx", 0) or 0) - off_rx) > 1048576
                         or abs(int(srv.get("vnstat_tx", 0) or 0) - off_tx) > 1048576):
+                    # 本周期已校准官方已用时，vnStat 基线变化吸收进校准差值，
+                    # 总量保持对齐官方，不把漏记流量重复算一遍。
+                    if str(srv.get("used_offset_period", "")) == pkey_v:
+                        before = monthly_used(srv, pkey_v, crx, ctx2)
+                        after_srv = dict(srv)
+                        after_srv["vnstat_rx"] = off_rx
+                        after_srv["vnstat_tx"] = off_tx
+                        after_srv["vnstat_period"] = pkey_v
+                        after = monthly_used(after_srv, pkey_v, crx, ctx2)
+                        srv["used_offset"] = int(srv.get("used_offset", 0) or 0) - (after - before)
                     srv["vnstat_rx"] = off_rx
                     srv["vnstat_tx"] = off_tx
                     srv["vnstat_period"] = pkey_v
@@ -1229,7 +1296,7 @@ def throttle_instruction(srv, now):
     pkey = period_key(srv, now)
     mrx, mtx = db_get_monthly(srv["id"], pkey)
     used = monthly_used(srv, pkey, mrx, mtx)
-    quota = float(srv.get("quota_gb", 0)) * (1000 ** 3)
+    quota = quota_bytes(srv)
     pct = (used / quota * 100) if quota > 0 else 0.0
     th = srv.get("throttle") or {}
     co = srv.get("cutoff") or {}
@@ -1508,7 +1575,7 @@ def server_view(srv, now, idx=0):
     mrx, mtx = db_get_monthly(srv["id"], ps.strftime("%Y-%m-%d"))
     mode = srv.get("net_mode", "tx")
     used = monthly_used(srv, ps.strftime("%Y-%m-%d"), mrx, mtx)
-    quota = float(srv.get("quota_gb", 0)) * (1000 ** 3)
+    quota = quota_bytes(srv)
     sla_pct, sla_blocks = db_sla(srv["id"], now) if last_ts else (0.0, [None] * 48)
     exp = (srv.get("expire_date") or "").strip()
     exp_days = None
@@ -1654,6 +1721,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .events h2 { font-size: 13.5px; color: #3a4656; margin-bottom: 6px; }
   .events .ev { font-size: 12.5px; color: #54687c; padding: 3px 0; border-top: 1px dashed #edf1f4; }
   .events .et { color: #93a3b1; margin-right: 8px; }
+  .eventshead { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+  .eventshead h2 { margin-bottom: 0; }
+  .eventshead .evswlab { margin-left: auto; font-size: 12.5px; color: #8a97a5; white-space: nowrap; }
+  .evswitch { position: relative; width: 51px; height: 31px; flex: none; cursor: pointer; touch-action: none; -webkit-tap-highlight-color: transparent; display: inline-block; }
+  .evswitch.dragging .knob, .evswitch.dragging .track { transition: none; }
+  .evswitch input { opacity: 0; width: 0; height: 0; position: absolute; }
+  .evswitch .track { position: absolute; inset: 0; background: #e9e9ea; border-radius: 999px; transition: .2s; }
+  .evswitch .knob { position: absolute; top: 2px; left: 2px; width: 27px; height: 27px; background: #fff; border-radius: 50%; box-shadow: 0 2px 6px rgba(0,0,0,.25); transition: .2s; }
+  .evswitch input:checked ~ .track { background: #30d158; }
+  .evswitch input:checked ~ .knob { transform: translateX(20px); }
+  .events.collapsed .eventshead { margin-bottom: 0; }
+  .events.collapsed #events { display: none; }
   .tag.warn { color: #b35c12; background: #fdeeda; border-color: #f3d3ac; }
   .tag.bad { color: #b3352a; background: #fdeceb; border-color: #f3c1bb; }
   .sortbtn { float: right; font-size: 13px; color: #3a7cc0; background: #fff; border: 1px solid #c9d8e6; border-radius: 999px; padding: 4px 14px; cursor: pointer; }
@@ -1797,6 +1876,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .events h2 { color: #e5e5ea; }
     .events .ev { color: #aeaeb2; border-top-color: #2c2c2e; }
     .events .et { color: #8e8e93; }
+    .eventshead .evswlab { color: #8e8e93; }
     .grip { color: #636366; }
     .throttlebar.limit { background: #33270f; color: #e5a83d; }
     .throttlebar.cutoff { background: #3d1f1c; color: #ff8a80; }
@@ -1849,7 +1929,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .switch input:checked ~ .knob { left: 22px; }
   .domlead { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; font-size: 14px; }
   .domlead input { width: 76px; }
-  .domcard input[type="text"], .domcard input[type="number"], .domcard input[type="date"] { padding: 8px 10px; border: 1px solid #d5dde5; border-radius: 8px; font-size: 14px; background: #fff; color: #2b3440; }
+  .domcard input[type="text"], .domcard input[type="number"] { padding: 8px 10px; border: 1px solid #d5dde5; border-radius: 8px; font-size: 14px; background: #fff; color: #2b3440; }
   .domrow { border-top: 1px dashed #e3eaf0; padding: 10px 0; }
   .domhead { display: flex; align-items: center; gap: 8px; }
   .domhead b { flex: 1; font-size: 15px; word-break: break-all; }
@@ -1860,6 +1940,41 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .domcard button.ghost { background: #fff; color: #2f7de1; border: 1px solid #c9d8e8; }
   .domcard button.danger { background: #d33a2c; }
   .domcard button:disabled { background: #e5e5ea; color: #8a97a5; cursor: default; }
+  .domdates .datebtn { flex: 1; min-width: 0; margin: 0; padding: 8px 6px; border: 1px solid #d5dde5; border-radius: 8px; font-size: 13.5px; min-height: 36px; background: #fff; color: #2b3440; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+  .domdates .datebtn.empty { color: #a7b0ba; }
+  .datewrap { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 130; align-items: flex-end; justify-content: center; }
+  .datewrap.show { display: flex; }
+  .datesheet { background: #fff; color: #2b3440; width: 100%; max-width: 520px; border-radius: 20px 20px 0 0; padding: 10px 18px calc(16px + env(safe-area-inset-bottom)); box-shadow: 0 -8px 36px rgba(0,0,0,.28); max-height: 92vh; overflow: auto; box-sizing: border-box; }
+  .datehandle { width: 42px; height: 5px; border-radius: 999px; background: #c7c7cc; margin: 2px auto 12px; touch-action: none; }
+  .datehead { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .datehead h3 { margin: 0; font-size: 17px; }
+  .datecancel { margin: 0; padding: 6px 2px; background: transparent; border: 0; color: #2563eb; font-size: 15px; cursor: pointer; }
+  .datesub { color: #8a97a5; font-size: 12.5px; line-height: 1.55; margin: 6px 0 10px; }
+  .datemonthrow { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .datemonth { margin: 0; padding: 6px 2px; background: transparent; border: 0; color: inherit; font-size: 20px; font-weight: 700; cursor: pointer; }
+  .datemonth:after { content: " \203a"; color: #2563eb; font-weight: 400; }
+  .datenav { display: flex; gap: 4px; }
+  .datenav button { margin: 0; width: 40px; height: 40px; padding: 0; background: transparent; border: 0; color: #2563eb; font-size: 30px; line-height: 1; cursor: pointer; }
+  .datejump { display: none; gap: 10px; margin: 8px 0 4px; }
+  .datejump.show { display: flex; }
+  .datejump select { flex: 1; padding: 8px; border: 1px solid #d5dde5; border-radius: 8px; font-size: 14px; background: #fff; color: #2b3440; }
+  .dateweek, .dategrid { display: grid; grid-template-columns: repeat(7, minmax(0,1fr)); }
+  .dateweek span { text-align: center; color: #8a97a5; font-size: 12.5px; padding: 8px 0 4px; }
+  .dateday { margin: 2px; padding: 0; height: 44px; background: transparent; border: 0; color: inherit; border-radius: 50%; font-size: 16px; cursor: pointer; }
+  .dateday.today { box-shadow: inset 0 0 0 2px #2563eb; color: #2563eb; font-weight: 700; }
+  .dateday.sel { background: #2563eb; color: #fff; font-weight: 700; }
+  .datefoot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; }
+  .datefoot button { margin: 0; padding: 7px 14px; border: 1px solid #c9d8e8; border-radius: 8px; background: #fff; color: #2f7de1; font-size: 13.5px; cursor: pointer; }
+  .datefoot button:disabled { background: #e9e9ea; color: #a7b0ba; border-color: #e9e9ea; cursor: default; }
+  .datefoot small { text-align: right; line-height: 1.5; color: #8a97a5; }
+  @media (min-width: 1024px) { .datewrap { align-items: center; padding: 20px; } .datesheet { border-radius: 20px; max-width: 460px; padding: 18px; } .datehandle { display: none; } }
+  @media (prefers-color-scheme: dark) {
+    .domdates .datebtn, .datesheet { background: #1c1c1e; border-color: #38383a; color: #fff; }
+    .domdates .datebtn.empty { color: #8e8e93; }
+    .datejump select { background: #2c2c2e; border-color: #38383a; color: #fff; }
+    .datefoot button { background: #2c2c2e; }
+    .datefoot button:disabled { background: #2c2c2e; }
+  }
   .modalwrap { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.4); z-index: 50; align-items: center; justify-content: center; padding: 20px; }
   .modalwrap.show { display: flex; }
   .modal { background: #fff; border-radius: 14px; padding: 18px; max-width: 380px; width: 100%; }
@@ -1872,7 +1987,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   @media (prefers-color-scheme: dark) {
     .domcard, .modal { background: #1c1c1e; border-color: #333; }
     .domcard h2, .domhead b, .modal h3 { color: #f2f2f7; }
-    .domcard input[type="text"], .domcard input[type="number"], .domcard input[type="date"] { background: #2c2c2e; border-color: #444; color: #f2f2f7; }
+    .domcard input[type="text"], .domcard input[type="number"] { background: #2c2c2e; border-color: #444; color: #f2f2f7; }
     .domcard button.ghost { background: #2c2c2e; }
   }
 
@@ -1926,14 +2041,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <div class="sortbar" id="sortbar">长按拖动卡片调整顺序，松手自动保存，单点任意卡片退出 <button id="sortExit" type="button">退出排序</button></div>
 <div class="summary" id="summary"></div>
 <div class="grid" id="grid"></div>
-<div class="events"><h2>最近事件</h2><div id="events"><div class="ev">暂无事件</div></div></div>
+<div class="events" id="eventsCard"><div class="eventshead"><h2>最近事件</h2><span class="evswlab">显示日志</span><label class="evswitch" aria-label="显示日志"><input type="checkbox" id="eventsToggle" checked onchange="setEventsVisible(this.checked)"><span class="track"></span><span class="knob"></span></label></div><div id="events"><div class="ev">暂无事件</div></div></div>
 <div class="domcard" id="domain_card"><h2>域名到期提醒</h2>
 <div class="domswrow"><span class="grow">域名到期提醒<small>没有挂任何 VPS 也会提醒；Telegram 和方糖同时发，各连发 3 天</small></span><span id="st_domain_on">开启</span><label class="switch"><input type="checkbox" id="domain_on" checked onchange="toggleDomainReminders(this)"><span class="track"></span><span class="knob"></span></label></div>
 <div class="domlead"><span>提前</span><input id="domain_lead" type="number" min="1" max="12" step="1" value="2"><span>个月提醒</span><button class="ghost" style="margin:0" onclick="saveDomainLead()">保存</button><small>默认 2 个月，所有域名共用</small></div>
 <div id="domain_list"></div>
 <div class="domrow"><b style="font-size:14px">手动添加域名</b>
 <div style="margin-top:7px"><input id="nd_domain" type="text" placeholder="域名 example.com" autocapitalize="none" style="width:100%"></div>
-<div class="domdates"><input id="nd_start" type="date" aria-label="开始时间"><span>～</span><input id="nd_expiry" type="date" aria-label="到期时间"></div>
+<div class="domdates"><input type="hidden" id="nd_start" value=""><button type="button" class="datebtn empty" data-date-for="nd_start" data-date-title="开始时间" aria-label="开始时间" onclick="openDatePicker(this)">未设置</button><span>～</span><input type="hidden" id="nd_expiry" value=""><button type="button" class="datebtn empty" data-date-for="nd_expiry" data-date-title="到期时间" aria-label="到期时间" onclick="openDatePicker(this)">未设置</button></div>
 <button onclick="addDomain()">＋ 添加域名</button></div>
 <small>系统按开始～到期自动算有效期年限，每周期到期前提前所填月数开始提醒（北京时间上午 9 点后发）；没点「今年已激活」时，1 个月、7 天、到期当天再各提醒一轮。Telegram 和方糖同时发、没有先后顺序，每轮每通道连发 3 个成功天数，没发成功不算、第二天继续；方糖当天免费额度用完就顺延到第二天，直到成功连发满 3 天。</small></div>
 <div class="modalwrap" id="domain_modal"><div class="modal"><h3 id="dm_title"></h3><p id="dm_text"></p>
@@ -1941,6 +2056,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </div>
 <div id="viewDetail" class="view"></div>
 <div id="viewCompare" class="view"></div>
+<div class="datewrap" id="date_wrap" onclick="if(event.target===this)closeDatePicker()"><div class="datesheet" id="date_sheet" role="dialog" aria-modal="true" aria-labelledby="date_title">
+<div class="datehandle" id="date_handle"></div>
+<div class="datehead"><h3 id="date_title">选择日期</h3><button type="button" class="datecancel" onclick="closeDatePicker()">取消</button></div>
+<div class="datesub">点具体某一天才填入；点空白处、下滑或取消，都不填。</div>
+<div class="datemonthrow"><button type="button" class="datemonth" id="date_month" onclick="toggleDateJump()" aria-label="快速跳到年和月"></button><span class="datenav"><button type="button" onclick="moveDateMonth(-1)" aria-label="上个月">‹</button><button type="button" onclick="moveDateMonth(1)" aria-label="下个月">›</button></span></div>
+<div class="datejump" id="date_jump"><select id="date_year" aria-label="年" onchange="jumpDate()"></select><select id="date_month_sel" aria-label="月" onchange="jumpDate()"><option value="0">1月</option><option value="1">2月</option><option value="2">3月</option><option value="3">4月</option><option value="4">5月</option><option value="5">6月</option><option value="6">7月</option><option value="7">8月</option><option value="8">9月</option><option value="9">10月</option><option value="10">11月</option><option value="11">12月</option></select></div>
+<div class="dateweek"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+<div class="dategrid" id="date_grid"></div>
+<div class="datefoot"><button type="button" id="date_clear" onclick="clearDatePick()">清空</button><small id="date_hint"></small></div>
+</div></div>
 <div id="cmpSheetWrap" class="sheetwrap" aria-hidden="true">
 <div class="sheetmask" onclick="closeCmpSheet()"></div>
 <div class="sheet" id="cmpSheet" role="dialog" aria-label="选择要对比的服务器">
@@ -1959,6 +2084,15 @@ function fmtBytes(n, dec) {
   const u = ["B", "KB", "MB", "GB", "TB"];
   let i = 0; n = Number(n);
   while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
+  return n.toFixed(dec === undefined ? (i === 0 ? 0 : 2) : dec) + " " + u[i];
+}
+function fmtTraffic(n, dec) {
+  /* 流量后台按 GiB（1024 进制）统计，和商家口径一致；显示仍写 GB/TB。
+     内存/磁盘仍用上面的 fmtBytes，原样不动。 */
+  if (n === null || n === undefined) return "-";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0; n = Number(n);
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
   return n.toFixed(dec === undefined ? (i === 0 ? 0 : 2) : dec) + " " + u[i];
 }
 function fmtSpeed(n) {
@@ -2024,7 +2158,7 @@ function render(servers) {
   let near = null; servers.forEach(s => { if (s.expire_days !== null && s.expire_days !== undefined && (near === null || s.expire_days < near.expire_days)) near = s; });
   document.getElementById("summary").innerHTML =
     "<span>在线 <b>" + onlineN + " / " + servers.length + "</b></span>" +
-    "<span>本月总流量 <b>" + fmtBytes(totalUsed) + "</b></span>" +
+    "<span>本月总流量 <b>" + fmtTraffic(totalUsed) + "</b></span>" +
     (near ? "<span>最近到期 <b>" + esc(near.name) + "</b>（" + (near.expire_days < 0 ? "已过期 " + (-near.expire_days) + " 天" : "剩 " + near.expire_days + " 天") + "）</span>" : "");
   document.getElementById("grid").innerHTML = servers.map(function (s) {
     const memPct = s.mem_total ? s.mem_used / s.mem_total * 100 : 0;
@@ -2075,7 +2209,7 @@ function render(servers) {
       '<div class="net"><span>↓ <b>' + fmtSpeed(s.rx_speed) + '</b></span><span>↑ <b>' + fmtSpeed(s.tx_speed) + '</b></span>' +
       (s.ip ? '<span>IP <b>' + esc(s.ip) + '</b></span>' : "") +
       '<span style="margin-left:auto">Load <b>' + Number(s.load1).toFixed(2) + '</b> · TCP <b>' + s.tcp + '</b></span></div>' +
-      '<div class="month"><span>月流量（' + modeName + '）</span><span><b' + (s.monthly.pct >= 80 ? ' style=\"color:#dd3a2e\"' : '') + '>' + fmtBytes(s.monthly.used) + ' / ' + fmtBytes(s.monthly.quota) + ' (' + s.monthly.pct.toFixed(1) + '%)</b> · ' + s.monthly.days_left + ' 天后重置' + (s.monthly.period_tz === 'utc' ? '（UTC）' : '') + '</span></div>' +
+      '<div class="month"><span>月流量（' + modeName + '）</span><span><b' + (s.monthly.pct >= 80 ? ' style=\"color:#dd3a2e\"' : '') + '>' + fmtTraffic(s.monthly.used) + ' / ' + fmtTraffic(s.monthly.quota) + ' (' + s.monthly.pct.toFixed(1) + '%)</b> · ' + s.monthly.days_left + ' 天后重置' + (s.monthly.period_tz === 'utc' ? '（UTC）' : '') + '</span></div>' +
       throttleBar(s) +
       (pills ? '<div class="pings"><span class="lab">延迟</span>' + pills + '</div>' : "") +
       (hasLoss ? '<div class="lossrow"><span class="lab">丢包</span>' + lossRow + '</div>' : "") +
@@ -2093,6 +2227,55 @@ function renderEvents(list) {
     return '<div class="ev"><span class="et">' + t + '</span>' + esc(e.text) + '</div>';
   }).join("");
 }
+/* 最近事件折叠开关：默认展开，关掉只剩标题一行，选择记在本机浏览器。 */
+function setEventsVisible(on) {
+  var card = document.getElementById("eventsCard");
+  var t = document.getElementById("eventsToggle");
+  if (t && t.checked !== !!on) t.checked = !!on;
+  if (card) card.classList.toggle("collapsed", !on);
+  try { localStorage.setItem("events_visible", on ? "1" : "0"); } catch (e) {}
+}
+(function initEventsToggle() {
+  var on = true;
+  try { on = localStorage.getItem("events_visible") !== "0"; } catch (e) {}
+  var card = document.getElementById("eventsCard");
+  var t = document.getElementById("eventsToggle");
+  if (t) t.checked = on;
+  if (card) card.classList.toggle("collapsed", !on);
+})();
+/* 苹果风开关：拖动圆钮跟手，松手过半定开/关；轻点切换（与 CF 版同一套）。 */
+document.addEventListener("pointerdown", function (ev) {
+  var sw = ev.target.closest ? ev.target.closest(".evswitch") : null;
+  if (!sw) return;
+  var input = sw.querySelector("input[type=checkbox]"), knob = sw.querySelector(".knob"), track = sw.querySelector(".track");
+  if (!input || !knob) return;
+  ev.preventDefault();
+  var startX = ev.clientX, startOn = input.checked, moved = false, pos = startOn ? 20 : 0;
+  sw.classList.add("dragging");
+  try { sw.setPointerCapture(ev.pointerId); } catch (e) {}
+  function onMove(e2) {
+    var dx = e2.clientX - startX;
+    if (Math.abs(dx) > 3) moved = true;
+    pos = Math.max(0, Math.min(20, (startOn ? 20 : 0) + dx));
+    knob.style.transform = "translateX(" + pos + "px)";
+    if (track) track.style.background = pos > 10 ? "#30d158" : "#e9e9ea";
+  }
+  function onUp() {
+    sw.removeEventListener("pointermove", onMove);
+    sw.removeEventListener("pointerup", onUp);
+    sw.removeEventListener("pointercancel", onUp);
+    sw.classList.remove("dragging");
+    knob.style.transform = ""; if (track) track.style.background = "";
+    var next = moved ? (pos > 10) : !startOn;
+    if (next !== input.checked) { input.checked = next; input.dispatchEvent(new Event("change", { bubbles: true })); }
+  }
+  sw.addEventListener("pointermove", onMove);
+  sw.addEventListener("pointerup", onUp);
+  sw.addEventListener("pointercancel", onUp);
+});
+document.addEventListener("click", function (ev) {
+  if (ev.target.closest && ev.target.closest(".evswitch")) ev.preventDefault();
+}, true);
 function renderPairing(list) {
   const bar = document.getElementById("pairbar");
   if (!list || !list.length) { bar.style.display = "none"; bar.innerHTML = ""; return; }
@@ -2813,6 +2996,87 @@ setInterval(function () {
   if (curView === "detail") loadDetail();
   else if (curView === "compare") loadCompare();
 }, 60000);
+
+/* 自定日期选择器（同步 CF 版 v20261229.8）：iOS 原生日期框空值点开会
+   默认填今天，所以日期是按钮 + 隐藏 ISO 值，只有点了具体某一天才写入；
+   点空白处、下滑、取消或 Esc 都不填，原有日期没选就关也不变。 */
+function parseYmd(val){var m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(String(val||""));if(!m)return null;var y=+m[1],mo=+m[2]-1,d=+m[3];var dt=new Date(Date.UTC(y,mo,d));if(dt.getUTCFullYear()!==y||dt.getUTCMonth()!==mo||dt.getUTCDate()!==d)return null;return{y:y,m:mo,d:d};}
+function fmtYmd(y,m,d){function p2(n){return String(n).padStart(2,"0");}return y+"-"+p2(m+1)+"-"+p2(d);}
+function dateLabel(val){var p=parseYmd(val);return p?p.y+"年"+(p.m+1)+"月"+p.d+"日":"未设置";}
+function dateField(id,title,val){var ok=parseYmd(val)?val:"";return '<input type="hidden" id="'+id+'" value="'+domEsc(ok)+'"><button type="button" class="datebtn'+(ok?"":" empty")+'" data-date-for="'+id+'" data-date-title="'+domEsc(title)+'" aria-label="'+domEsc(title)+'" onclick="openDatePicker(this)">'+domEsc(dateLabel(ok))+"</button>";}
+function syncDateBtn(id){var inp=document.getElementById(id),btn=document.querySelector('[data-date-for="'+id+'"]');if(!inp||!btn)return;var ok=parseYmd(inp.value)?inp.value:"";inp.value=ok;btn.textContent=dateLabel(ok);btn.classList.toggle("empty",!ok);}
+function setDateValue(id,val){var inp=document.getElementById(id);if(!inp)return;inp.value=parseYmd(val)?val:"";syncDateBtn(id);}
+function bjToday(){var d=new Date(Date.now()+8*3600*1000);return{y:d.getUTCFullYear(),m:d.getUTCMonth(),d:d.getUTCDate()};}
+var datePick={id:"",year:0,month:0,selected:""};
+function openDatePicker(btn){
+ var id=btn.getAttribute("data-date-for"),inp=document.getElementById(id);if(!inp)return;
+ var cur=parseYmd(inp.value),today=bjToday();
+ datePick={id:id,year:cur?cur.y:today.y,month:cur?cur.m:today.m,selected:cur?inp.value:""};
+ document.getElementById("date_title").textContent=btn.getAttribute("data-date-title")||"选择日期";
+ document.getElementById("date_jump").className="datejump";
+ renderDatePicker();
+ document.getElementById("date_wrap").className="datewrap show";
+ document.body.style.overflow="hidden";
+}
+function closeDatePicker(){
+ document.getElementById("date_wrap").className="datewrap";
+ document.body.style.overflow="";
+ datePick.id="";
+}
+function renderDatePicker(){
+ var y=datePick.year,m=datePick.month,today=bjToday(),todayVal=fmtYmd(today.y,today.m,today.d);
+ document.getElementById("date_month").textContent=y+"年"+(m+1)+"月";
+ var yearSel=document.getElementById("date_year"),lo=Math.min(1990,y),hi=Math.max(2070,y),opts="";
+ for(var yy=lo;yy<=hi;yy++)opts+='<option value="'+yy+'"'+(yy===y?" selected":"")+">"+yy+"年</option>";
+ yearSel.innerHTML=opts;
+ document.getElementById("date_month_sel").value=String(m);
+ var first=new Date(Date.UTC(y,m,1)),offset=(first.getUTCDay()+6)%7,days=new Date(Date.UTC(y,m+1,0)).getUTCDate(),html="";
+ for(var i=0;i<offset;i++)html+="<span></span>";
+ for(var d=1;d<=days;d++){
+  var val=fmtYmd(y,m,d),cls="dateday"+(val===todayVal?" today":"")+(val===datePick.selected?" sel":"");
+  html+='<button type="button" class="'+cls+'" data-date-day="'+d+'" onclick="pickDateDay('+d+')" aria-label="'+y+"年"+(m+1)+"月"+d+'日">'+d+"</button>";
+ }
+ document.getElementById("date_grid").innerHTML=html;
+ document.getElementById("date_clear").disabled=!datePick.selected;
+ document.getElementById("date_hint").textContent=datePick.selected?("已选 "+dateLabel(datePick.selected)+"，点新日期才更换"):"今天只蓝圈标出，不会自动填";
+}
+function moveDateMonth(delta){
+ var t=new Date(Date.UTC(datePick.year,datePick.month+delta,1));
+ datePick.year=t.getUTCFullYear();datePick.month=t.getUTCMonth();renderDatePicker();
+}
+function toggleDateJump(){
+ var j=document.getElementById("date_jump");
+ j.className=j.className.indexOf("show")>=0?"datejump":"datejump show";
+}
+function jumpDate(){
+ datePick.year=Number(document.getElementById("date_year").value);
+ datePick.month=Number(document.getElementById("date_month_sel").value);
+ renderDatePicker();
+}
+function pickDateDay(day){
+ if(!datePick.id)return;
+ setDateValue(datePick.id,fmtYmd(datePick.year,datePick.month,day));
+ closeDatePicker();
+}
+function clearDatePick(){
+ if(!datePick.id||!datePick.selected)return;
+ setDateValue(datePick.id,"");
+ closeDatePicker();
+}
+document.addEventListener("keydown",function(ev){
+ if(ev.key==="Escape"&&document.getElementById("date_wrap").className.indexOf("show")>=0)closeDatePicker();
+});
+(function(){
+ var handle=document.getElementById("date_handle"),startY=null;
+ if(!handle)return;
+ handle.addEventListener("touchstart",function(e){startY=e.touches[0].clientY;},{passive:true});
+ handle.addEventListener("touchmove",function(e){
+  if(startY===null)return;
+  if(e.touches[0].clientY-startY>60){startY=null;closeDatePicker();}
+ },{passive:true});
+ handle.addEventListener("touchend",function(){startY=null;},{passive:true});
+})();
+
 var DOMAIN_DATA = null;
 function domEsc(s) { return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
 function domVal(id) { var e = document.getElementById(id); return e ? e.value : ""; }
@@ -2830,7 +3094,7 @@ function renderDomains(dr) {
     return '<div class="domrow"><div class="domhead"><b>' + domEsc(d.domain) + '</b>' +
       '<button style="margin:0;flex:none" ' + (d.can_activate ? '' : 'disabled ') + 'data-id="' + d.id + '" onclick="activateDomain(this.dataset.id)">' + (d.last_activated_at && !d.can_activate ? '今年已激活 ✓' : '今年已激活') + '</button></div>' +
       '<input type="hidden" id="dm_domain_' + d.id + '" value="' + domEsc(d.domain) + '">' +
-      '<div class="domdates"><input id="dm_start_' + d.id + '" type="date" aria-label="开始时间" value="' + domEsc(d.start) + '"><span>～</span><input id="dm_expiry_' + d.id + '" type="date" aria-label="到期时间" value="' + domEsc(d.expiry) + '"></div>' +
+      '<div class="domdates">' + dateField("dm_start_" + d.id, "开始时间", d.start) + '<span>～</span>' + dateField("dm_expiry_" + d.id, "到期时间", d.expiry) + '</div>' +
       '<div class="dommeta">有效期 <b>' + domEsc(d.validity) + '</b> · 下次提醒：<b>' + domEsc(d.next_reminder) + '</b>' +
       (d.can_activate ? '' : '<br>' + domEsc(d.activate_from) + ' 开始提醒后「今年已激活」按钮才亮') +
       (d.last_activated_text ? '<br>上次点「已激活」：' + domEsc(d.last_activated_text) + '（北京时间）' : '') + '</div>' +
@@ -2880,7 +3144,7 @@ function saveDomainLead() {
 }
 function addDomain() {
   domainPost({ action: "add", domain: domVal("nd_domain").trim(), start: domVal("nd_start"), expiry: domVal("nd_expiry") })
-    .then(function () { document.getElementById("nd_domain").value = ""; document.getElementById("nd_start").value = ""; document.getElementById("nd_expiry").value = ""; })
+    .then(function () { document.getElementById("nd_domain").value = ""; setDateValue("nd_start", ""); setDateValue("nd_expiry", ""); })
     .catch(function (e) { alert(e.message); });
 }
 function saveDomain(id) {
@@ -3558,7 +3822,7 @@ def add_server(server_id, name, country="", quota_gb="0", net_mode="tx", reset_d
     token = secrets.token_urlsafe(24)
     cfg.setdefault("servers", []).append({
         "id": server_id, "name": name, "token": token,
-        "flag": "", "country": cc, "tags": [], "quota_gb": q, "reset_day": rd, "net_mode": mode,
+        "flag": "", "country": cc, "tags": [], "quota_gb": q, "quota_unit": "gib", "reset_day": rd, "net_mode": mode,
         "expire_date": exp, "last_ip": "",
         "period_tz": "utc" if _is_oracle_server({"id": server_id, "name": name}) else "local",
         "show_alive": True, "show_alive_set": True, "server_type": "auto",
@@ -3589,6 +3853,8 @@ def list_servers():
             extra += " | 到期 " + s["expire_date"]
         if period_tz(s) == "utc":
             extra += " | UTC重置"
+        if str(s.get("used_offset_period", "")) == period_key(s):
+            extra += " | 本周期已校准官方已用"
         print("%s | %s | 上限 %s GB | 计费 %s | 每月%s号重置%s" % (
             s.get("id"), server_display_name(s), s.get("quota_gb", 0),
             s.get("net_mode", "tx"), s.get("reset_day", 1), extra))
@@ -3610,9 +3876,10 @@ def set_quota(server_id, gb, mode):
     for s in cfg.get("servers", []):
         if s.get("id") == server_id:
             s["quota_gb"] = gb_val
+            s["quota_unit"] = "gib"
             s["net_mode"] = mode
             save_config(cfg)
-            print("已设置：%s 上限 %s GB，计费 %s（只改了这一台，其他服务器不受影响）" % (server_id, gb_val, mode))
+            print("已设置：%s 上限 %s GB，计费 %s（商家口径，2TB=2048，10TB=10240；只改了这一台，其他服务器不受影响）" % (server_id, gb_val, mode))
             return
     print("找不到 id 为 %s 的服务器，现在有：" % server_id)
     list_servers()
@@ -4064,23 +4331,43 @@ def set_country(server_id, cc):
     list_servers()
 
 
-def set_offset(server_id, gb_str):
-    try:
-        gb = float(gb_str)
-    except (TypeError, ValueError):
-        print("数字不对，填服务商控制台显示的本月已用 GB 数（如 85.84），填 0 清除")
-        return
-    if gb < 0:
-        print("不能填负数")
-        return
+def set_offset(server_id, gb_str=None):
+    """官方已用流量校准（同步 CF 版 v20261229.3 起；旧版没有网页设置页，
+    走服务器管理菜单 7 / 命令 set-official-used，set-offset 是旧命令名保留兼容）。
+    填商家页面当前已用 GB：本周期月流量对齐官方值，之后继续累计；
+    再校准是替换不是叠加；留空只看面板当前数不改；填 0 清除校准；
+    负数拒绝；下个周期自动失效。内部仍存 used_offset 差值（字节），
+    旧版已存的起点差值原样继续生效，直到重新校准或清除。"""
     cfg = load_config()
     for s in cfg.get("servers", []):
         if s.get("id") == server_id:
-            ps = period_start(period_now(s), s.get("reset_day", 1))
-            s["used_offset"] = int(round(gb * (1000 ** 3)))
-            s["used_offset_period"] = ps.strftime("%Y-%m-%d")
+            pkey = period_key(s)
+            mrx, mtx = db_get_monthly(server_id, pkey)
+            cur = monthly_used(s, pkey, mrx, mtx)
+            if gb_str is None or str(gb_str).strip() == "":
+                print("面板当前：%s 本周期已用 %s（%.2f GB）。校准就填商家页面当前已用 GB，保存后对齐官方值、之后继续累计；填 0 清除校准；不填不改。"
+                      % (server_id, fmt_traffic_gb(cur), cur / GIB))
+                return
+            try:
+                gb = float(gb_str)
+            except (TypeError, ValueError):
+                print("官方已用校准要填不小于 0 的数字（留空不改，填 0 清除校准）")
+                return
+            if gb < 0 or gb != gb or gb == float("inf"):
+                print("官方已用校准要填不小于 0 的数字（留空不改，填 0 清除校准）")
+                return
+            if gb == 0:
+                s["used_offset"] = 0
+                s["used_offset_period"] = ""
+                save_config(cfg)
+                print("已清除校准：%s 本周期已用回到面板累计 %s（只改了这一台）"
+                      % (server_id, fmt_traffic_gb(monthly_used(s, pkey, mrx, mtx))))
+                return
+            s["used_offset"] = official_calibration_offset(s, pkey, mrx, mtx, gb)
+            s["used_offset_period"] = pkey
             save_config(cfg)
-            print("已设置：%s 本周期已用流量起点为 %s（只对当前周期有效，下个周期自动清零）" % (server_id, fmt_gb(s["used_offset"])))
+            print("已校准：%s 本周期已用对齐官方 %s（面板原来 %s），之后继续累计；再校准直接填新官方数（替换不叠加），下个周期自动失效"
+                  % (server_id, fmt_traffic_gb(gb * GIB), fmt_traffic_gb(cur)))
             return
     print("找不到 id 为 %s 的服务器，现在有：" % server_id)
     list_servers()
@@ -4100,7 +4387,7 @@ def set_reset(server_id, day_str):
         if s.get("id") == server_id:
             s["reset_day"] = day
             save_config(cfg)
-            print("已设置：%s 的流量每月 %d 号重置（和服务商周期对齐后，再用菜单 7 把已用流量补成控制台的数）" % (server_id, day))
+            print("已设置：%s 的流量每月 %d 号重置（和服务商周期对齐后，再用服务器管理菜单 7 校准官方已用）" % (server_id, day))
             return
     print("找不到 id 为 %s 的服务器，现在有：" % server_id)
     list_servers()
@@ -4318,8 +4605,8 @@ def main():
     if len(sys.argv) >= 4 and sys.argv[1] == "set-country":
         set_country(sys.argv[2], sys.argv[3])
         return
-    if len(sys.argv) >= 4 and sys.argv[1] == "set-offset":
-        set_offset(sys.argv[2], sys.argv[3])
+    if len(sys.argv) >= 3 and sys.argv[1] in ("set-offset", "set-official-used"):
+        set_offset(sys.argv[2], sys.argv[3] if len(sys.argv) >= 4 else None)
         return
     if len(sys.argv) >= 4 and sys.argv[1] == "set-reset":
         set_reset(sys.argv[2], sys.argv[3])
