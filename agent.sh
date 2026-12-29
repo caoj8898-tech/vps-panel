@@ -53,40 +53,48 @@ country_code() {
   esac
 }
 
-ip_address() {
-  local dir cache ip now mt src
+ip_family() {
+  # $1 = 4 或 6：分别查公网 IPv4 / IPv6，面板据此标 IPv4 / IPv6 / 双栈。
+  # 查到缓存 7 天；查不到（没有这个协议）缓存 1 小时，避免每轮上报都等超时。
+  # 本机没有该协议的默认路由时直接返回空，不发任何请求。
+  local fam=$1 dir cache ip now mt src pat
   dir=$(dirname "$CONF")
-  cache="$dir/ip.cache"
-  if test -f "$cache"; then
-    mt=$(stat -c %Y "$cache" 2>/dev/null || echo 0)
-    now=$(date +%s)
-    if test $((now - mt)) -lt 604800; then
-      cat "$cache" 2>/dev/null
+  cache="$dir/ip$fam.cache"
+  if command -v ip >/dev/null 2>&1; then
+    if ! ip "-$fam" route show default 2>/dev/null | grep -q .; then
+      printf ''
       return
     fi
   fi
+  if test -f "$cache"; then
+    mt=$(stat -c %Y "$cache" 2>/dev/null || echo 0)
+    now=$(date +%s)
+    ip=$(cat "$cache" 2>/dev/null)
+    if test -n "$ip" && test $((now - mt)) -lt 604800; then
+      printf '%s' "$ip"
+      return
+    fi
+    if test -z "$ip" && test $((now - mt)) -lt 3600; then
+      printf ''
+      return
+    fi
+  fi
+  if test "$fam" = "4"; then
+    pat='([0-9]{1,3}\.){3}[0-9]{1,3}'
+  else
+    pat='([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}'
+  fi
   ip=""
   for src in "https://ipapi.co/ip/" "https://ifconfig.me/ip" "https://icanhazip.com" "https://ip.sb"; do
-    ip=$(curl -4 -s -m 5 "$src" 2>/dev/null | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)
-    case "$ip" in
-      *.*.*.*) break;;
+    ip=$(curl "-$fam" -s -m 4 "$src" 2>/dev/null | grep -Eo "$pat" | head -n 1)
+    case "$fam:$ip" in
+      4:*.*.*.*) break;;
+      6:*:*) break;;
       *) ip="";;
     esac
   done
-  if test -z "$ip"; then
-    for src in "https://ipapi.co/ip/" "https://ifconfig.me/ip" "https://icanhazip.com" "https://ip.sb"; do
-      ip=$(curl -s -m 5 "$src" 2>/dev/null | grep -Eo '([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}' | head -n 1)
-      case "$ip" in
-        *:*) break;;
-        *) ip="";;
-      esac
-    done
-  fi
-  case "$ip" in
-    *.*.*.*) printf '%s' "$ip" > "$cache" 2>/dev/null; printf '%s' "$ip";;
-    *:*) printf '%s' "$ip" > "$cache" 2>/dev/null; printf '%s' "$ip";;
-    *) printf '';;
-  esac
+  printf '%s' "$ip" > "$cache" 2>/dev/null
+  printf '%s' "$ip"
 }
 
 agent_id() {
@@ -510,7 +518,7 @@ reconcile_throttle() {
 }
 
 collect_and_send() {
-  local iface model cores pct mem_total mem_avail mem_used disk_used disk_total rx tx load1 tcp up pings_json cc ipaddr osname vstat vrx vtx
+  local iface model cores pct mem_total mem_avail mem_used disk_used disk_total rx tx load1 tcp up pings_json cc ipaddr ip4addr ip6addr osname vstat vrx vtx
   iface=$(iface_name)
   model=$(json_escape "$(cpu_model)")
   cores=$(nproc 2>/dev/null || echo 1)
@@ -555,7 +563,9 @@ collect_and_send() {
   if [ -n "$tretrans" ]; then tretrans_json="$tretrans"; else tretrans_json="null"; fi
 
   cc=$(country_code)
-  ipaddr=$(ip_address)
+  ip4addr=$(ip_family 4)
+  ip6addr=$(ip_family 6)
+  ipaddr=${ip4addr:-$ip6addr}
   osname=$(json_escape "$(os_name)")
   vstat=$(vnstat_month)
   if test -n "$vstat"; then
@@ -570,8 +580,8 @@ collect_and_send() {
   twant=$(throttle_state_get want)
   if [ "$tstate" = "none" ] && { [ "$twant" = "limit" ] || [ "$twant" = "cutoff" ]; } && test -f "$THROTTLE_HOLD"; then tstate="held"; fi
   local json
-  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","os":"%s","arch":"%s","virt":"%s","created":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s"}' \
-    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$osname" "$(json_escape "$ARCH_NAME")" "$(json_escape "$VIRT_NAME")" "$(json_escape "$CREATED_DATE")" "$vrx" "$vtx" "$tstate" "$AGENT_SHA")
+  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","ip4":"%s","ip6":"%s","os":"%s","arch":"%s","virt":"%s","created":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s"}' \
+    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$ip4addr" "$ip6addr" "$osname" "$(json_escape "$ARCH_NAME")" "$(json_escape "$VIRT_NAME")" "$(json_escape "$CREATED_DATE")" "$vrx" "$vtx" "$tstate" "$AGENT_SHA")
 
   local resp rc
   local hdrf

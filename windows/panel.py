@@ -64,6 +64,85 @@ def quota_bytes(srv):
         return 0
 
 
+# 首页「按种类」分组（同步 CF 版 v20261229.9-.12）：分组名可改（空 = 默认），
+# 自定义分组 + 每组组内顺序存 config.json 顶层 group_labels / home_groups，
+# 电脑手机一致。一台只进一个自定义组（先到先得）；没进自定义组的按自动
+# 种类（甲骨文按类型、AWS 按服务商/名称、其余普通组）归组。组内顺序和
+# 手动顺序（servers 数组顺序）互不影响，新机器排所属组最后。
+DEFAULT_GROUP_LABELS = {"oracle": "甲骨文 Oracle", "aws": "AWS", "vps": "普通 VPS"}
+
+
+def group_labels_of(cfg):
+    raw = (cfg or {}).get("group_labels")
+    if not isinstance(raw, dict):
+        raw = {}
+    out = {}
+    for k, default in DEFAULT_GROUP_LABELS.items():
+        v = re.sub(r"\s+", " ", str(raw.get(k) or "")).strip()[:32]
+        out[k] = v or default
+    return out
+
+
+def normalize_home_groups(raw, valid_ids=None):
+    obj = raw
+    if isinstance(obj, str):
+        try:
+            obj = json.loads(obj or "{}")
+        except Exception:
+            obj = {}
+    if not isinstance(obj, dict):
+        obj = {}
+
+    def id_ok(v):
+        return bool(re.fullmatch(r"[A-Za-z0-9_-]{1,48}", str(v or "")))
+
+    def clean_ids(arr):
+        out, seen = [], set()
+        for v in arr if isinstance(arr, list) else []:
+            i = str(v or "")
+            if not id_ok(i) or i in seen:
+                continue
+            if valid_ids is not None and i not in valid_ids:
+                continue
+            seen.add(i)
+            out.append(i)
+            if len(out) >= 200:
+                break
+        return out
+
+    custom, used_members, used_group_ids = [], set(), set()
+    for g in obj.get("custom") if isinstance(obj.get("custom"), list) else []:
+        if not isinstance(g, dict):
+            continue
+        gid = str(g.get("id") or "")
+        if not id_ok(gid) or gid in DEFAULT_GROUP_LABELS or gid in used_group_ids:
+            continue
+        name = re.sub(r"\s+", " ", str(g.get("name") or "")).strip()[:32]
+        if not name:
+            continue
+        used_group_ids.add(gid)
+        members = [i for i in clean_ids(g.get("members")) if i not in used_members]
+        used_members.update(members)
+        custom.append({"id": gid, "name": name, "members": members})
+        if len(custom) >= 20:
+            break
+    orders = {}
+    raw_orders = obj.get("orders") if isinstance(obj.get("orders"), dict) else {}
+    for k, v in raw_orders.items():
+        if not id_ok(k):
+            continue
+        if k not in DEFAULT_GROUP_LABELS and k not in used_group_ids:
+            continue
+        lst = clean_ids(v)
+        if lst:
+            orders[k] = lst
+    return {"custom": custom, "orders": orders}
+
+
+def home_groups_of(cfg):
+    return normalize_home_groups((cfg or {}).get("home_groups") or {})
+
+
 def load_config():
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         cfg = json.load(f)
@@ -1269,6 +1348,24 @@ def handle_report(srv, payload, cfg=None):
             save_config(cfg)
         except Exception:
             pass
+    if cfg is not None:
+        ip_changed = False
+        for field, key in (("ip4", "last_ip4"), ("ip6", "last_ip6")):
+            if field not in payload:
+                continue  # 旧 Agent 不报这两个字段，已知的不冲掉
+            v = clean_ip(payload.get(field))
+            if field == "ip4" and ":" in v:
+                v = ""
+            if field == "ip6" and v and ":" not in v:
+                v = ""
+            if v != (srv.get(key) or ""):
+                srv[key] = v
+                ip_changed = True
+        if ip_changed:
+            try:
+                save_config(cfg)
+            except Exception:
+                pass
     ip = str(payload.get("ip") or "").strip()
     if ip and cfg is not None:
         old_ip = srv.get("last_ip") or ""
@@ -1577,6 +1674,20 @@ def server_view(srv, now, idx=0):
     used = monthly_used(srv, ps.strftime("%Y-%m-%d"), mrx, mtx)
     quota = quota_bytes(srv)
     sla_pct, sla_blocks = db_sla(srv["id"], now) if last_ts else (0.0, [None] * 48)
+    # IPv4/IPv6 标识：新 Agent 分别上报 ip4/ip6（空 = 没有）；旧 Agent 只报
+    # 一个 ip，按形状分类。
+    ip4 = clean_ip(p.get("ip4") or srv.get("last_ip4") or "")
+    ip6 = clean_ip(p.get("ip6") or srv.get("last_ip6") or "")
+    if ":" in ip4:
+        ip4 = ""
+    if ip6 and ":" not in ip6:
+        ip6 = ""
+    if not ip4 and not ip6:
+        legacy = clean_ip(p.get("ip") or srv.get("last_ip") or "")
+        if ":" in legacy:
+            ip6 = legacy
+        else:
+            ip4 = legacy
     exp = (srv.get("expire_date") or "").strip()
     exp_days = None
     if exp and not is_oracle_type(srv):
@@ -1623,7 +1734,9 @@ def server_view(srv, now, idx=0):
         },
         "sla_pct": round(sla_pct, 2),
         "sla_blocks": sla_blocks,
-        "ip": p.get("ip", "") or srv.get("last_ip", ""),
+        "ip": ip4 or ip6 or p.get("ip", "") or srv.get("last_ip", ""),
+        "ip4": ip4,
+        "ip6": ip6,
         "expire_date": exp,
         "expire_days": exp_days,
         "server_type": server_type(srv),
@@ -1658,7 +1771,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   body { background: __BG_COLOR__; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; color: #2b3440; padding: 18px; }
   h1 { font-size: 17px; font-weight: 600; margin: 2px 2px 14px; color: #3a4656; }
   h1 small { color: #8a97a5; font-weight: 400; font-size: 12px; margin-left: 8px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 14px; position: relative; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(330px, 100%), 1fr)); gap: 14px; position: relative; }
   .drop-ph { border: 2px dashed #b9c4cf; border-radius: 14px; background: rgba(43,52,64,.05); box-sizing: border-box; }
   body.dragging .card { animation: none; }
   .card { background: #fff; border: 1px solid #dde4ea; border-radius: 14px; padding: 14px 16px 12px; box-shadow: 0 1px 3px rgba(30,50,80,.05); -webkit-touch-callout: none; }
@@ -1713,9 +1826,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .blocks i.na { background: #edf1f4; }
   .sla .pct { font-size: 12px; font-weight: 700; color: #1d9e5f; background: #e7f7ee; border-radius: 5px; padding: 1px 6px; white-space: nowrap; }
   .off-note { color: #a33; font-size: 12px; margin-top: 8px; }
-  .summary { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 2px 14px; }
+  .summary { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 2px 14px; align-items: center; }
   .summary span { font-size: 12.5px; color: #54687c; background: #fff; border: 1px solid #dde4ea; border-radius: 999px; padding: 4px 12px; }
   .summary b { color: #2b3440; }
+  .summary .viewseg { margin-left: auto; display: inline-flex; background: #e9edf2; border: 0; border-radius: 9px; padding: 2px; gap: 2px; flex: none; }
+  .viewseg button { border: 0; background: transparent; color: #66788c; font-size: 12.5px; padding: 4px 12px; border-radius: 7px; cursor: pointer; font-family: inherit; white-space: nowrap; }
+  .viewseg button.on { background: #fff; color: #1f2937; font-weight: 600; box-shadow: 0 1px 3px rgba(30,50,80,.15); }
+  .grouphead { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 8px; margin: 8px 2px -4px; padding-bottom: 7px; border-bottom: 1px solid #dde4ea; color: #3a7cc0; font-size: 14px; font-weight: 700; }
+  .grouphead:first-child { margin-top: 0; }
+  .grouphead small { color: #8a97a5; font-size: 12px; font-weight: 400; }
+  .ipbadge { font-size: 10.5px; font-weight: 700; color: #fff; border-radius: 5px; padding: 1px 6px; vertical-align: 1px; white-space: nowrap; }
+  .ipbadge.v4 { background: #7c4dff; }
+  .ipbadge.v6 { background: #0a9d6c; }
+  .ipbadge.dual { background: linear-gradient(90deg, #7c4dff, #0a9d6c); }
   .pairbar { display: none; background: #fff7e6; border: 1px solid #f0d9a8; color: #8a6414; border-radius: 10px; padding: 9px 13px; font-size: 13px; margin: 0 2px 12px; }
   .events { margin-top: 18px; background: #fff; border: 1px solid #dde4ea; border-radius: 14px; padding: 12px 16px; }
   .events h2 { font-size: 13.5px; color: #3a4656; margin-bottom: 6px; }
@@ -1738,7 +1861,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .sortbtn { float: right; font-size: 13px; color: #3a7cc0; background: #fff; border: 1px solid #c9d8e6; border-radius: 999px; padding: 4px 14px; cursor: pointer; }
   .sortbtn.done { background: #2563eb; color: #fff; border-color: #2563eb; }
   .sortbar { display: none; background: #dbeafe; color: #1e40af; border-radius: 10px; padding: 8px 13px; font-size: 13px; margin: 0 2px 12px; }
-  body.editing .sortbar { display: block; }
+  body.editing .sortbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .sortexit { flex: none; font-size: 13px; font-weight: 600; color: #fff; background: #2563eb; border: 0; border-radius: 999px; padding: 5px 14px; cursor: pointer; }
   body.editing .card { touch-action: pinch-zoom; }
   body.editing .card { animation: jiggle .35s ease-in-out infinite; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   body.editing .card.dragging { animation: none; cursor: grabbing; box-shadow: 0 10px 24px rgba(30,50,80,.25); opacity: .96; position: relative; z-index: 5; will-change: transform; }
@@ -1868,6 +1992,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .off-note { color: #ff8a80; }
     .summary span { color: #aeaeb2; background: #1c1c1e; border-color: #38383a; }
     .summary b { color: #fff; }
+    .summary .viewseg { background: #2c2c2e; }
+    .viewseg button { color: #aeaeb2; }
+    .viewseg button.on { background: #48484a; color: #fff; box-shadow: none; }
+    .grouphead { border-bottom-color: #38383a; color: #5ac8fa; }
+    .grouphead small { color: #8e8e93; }
     .pairbar { background: #33270f; border-color: #5a4517; color: #e5a83d; }
     .sortbar { background: #12294d; color: #7fb3ff; }
     .sortbtn { color: #5ac8fa; background: #1c1c1e; border-color: #38383a; }
@@ -1984,6 +2113,32 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .mbtns button { flex: 1; padding: 10px; border-radius: 9px; border: 0; font-size: 14px; cursor: pointer; background: #2f7de1; color: #fff; }
   .mbtns button.ghost { background: #eef1f4; color: #2b3440; }
   .mbtns button.danger { background: #d33a2c; }
+  .grouplabels { display: flex; gap: 10px; flex-wrap: wrap; }
+  .grouplabels > div { flex: 1 1 160px; min-width: 0; }
+  .grouplabels label { display: block; font-size: 12.5px; color: #8a97a5; margin-bottom: 4px; }
+  .grouplabels input { width: 100%; box-sizing: border-box; }
+  .cgtitle { font-size: 13px; font-weight: 700; color: #2563eb; margin: 16px 0 2px; }
+  .cgrow { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px dashed #edf1f4; }
+  .cgrow input { flex: 1; min-width: 0; }
+  .cgrow button { margin: 0; padding: 8px 12px; font-size: 13.5px; white-space: nowrap; }
+  .domcard button.addgroup { display: block; width: 100%; margin: 12px 0 0; padding: 13px; background: transparent; color: #2563eb; border: 1.5px dashed #b9cfe8; border-radius: 12px; font-size: 15px; font-weight: 600; }
+  .groupmsg { font-size: 13px; color: #1d9e5f; margin-top: 8px; min-height: 16px; }
+  .groupmsg.err { color: #d33a2c; }
+  .groupsearch { display: flex; align-items: center; gap: 7px; background: #e9e9ee; border-radius: 999px; padding: 8px 14px; margin: 10px 0; color: #8a97a5; }
+  .groupsearch input { flex: 1; border: 0; background: transparent; padding: 0; font-size: 15px; outline: none; min-width: 0; color: inherit; }
+  .grouprow { display: flex; align-items: center; gap: 10px; width: 100%; margin: 0; padding: 13px 2px; background: transparent; color: inherit; border: 0; border-bottom: 1px solid #e5e5ea; border-radius: 0; font-size: 15px; text-align: left; cursor: pointer; font-family: inherit; }
+  .grouprow .gname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .grouprow .gcheck { color: #2563eb; font-weight: 800; font-size: 17px; width: 22px; text-align: center; flex: none; }
+  .groupdone { width: 100%; margin: 14px 0 0; padding: 13px; border: 0; background: #2f7de1; color: #fff; font-size: 15px; font-weight: 700; border-radius: 12px; cursor: pointer; }
+  .groupnamefield label { display: block; font-size: 12.5px; color: #8a97a5; margin-bottom: 4px; }
+  .groupnamefield input { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #d5dde5; border-radius: 8px; font-size: 14px; background: #fff; color: #2b3440; }
+  @media (prefers-color-scheme: dark) {
+    .cgrow { border-top-color: #38383a; }
+    .domcard button.addgroup { border-color: #3a4a63; }
+    .groupsearch { background: #2c2c2e; }
+    .grouprow { border-bottom-color: #38383a; }
+    .groupnamefield input { background: #2c2c2e; border-color: #444; color: #f2f2f7; }
+  }
   @media (prefers-color-scheme: dark) {
     .domcard, .modal { background: #1c1c1e; border-color: #333; }
     .domcard h2, .domhead b, .modal h3 { color: #f2f2f7; }
@@ -2038,7 +2193,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <div class="domstatus" id="domainStatus"></div>
 <h1><button class="sortbtn" id="sortBtn" type="button">排序</button><button class="cmpbtn" id="cmpBtn" type="button">全部对比</button>__SITE_TITLE__<small id="clock"></small></h1>
 <div class="pairbar" id="pairbar"></div>
-<div class="sortbar" id="sortbar">长按拖动卡片调整顺序，松手自动保存，单点任意卡片退出 <button id="sortExit" type="button">退出排序</button></div>
+<div class="sortbar" id="sortbar"><span>长按拖动卡片调整顺序，松手自动保存，单点任意卡片退出</span><button class="sortexit" id="sortExit" type="button">退出排序</button></div>
 <div class="summary" id="summary"></div>
 <div class="grid" id="grid"></div>
 <div class="events" id="eventsCard"><div class="eventshead"><h2>最近事件</h2><span class="evswlab">显示日志</span><label class="evswitch" aria-label="显示日志"><input type="checkbox" id="eventsToggle" checked onchange="setEventsVisible(this.checked)"><span class="track"></span><span class="knob"></span></label></div><div id="events"><div class="ev">暂无事件</div></div></div>
@@ -2053,9 +2208,29 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <small>系统按开始～到期自动算有效期年限，每周期到期前提前所填月数开始提醒（北京时间上午 9 点后发）；没点「今年已激活」时，1 个月、7 天、到期当天再各提醒一轮。Telegram 和方糖同时发、没有先后顺序，每轮每通道连发 3 个成功天数，没发成功不算、第二天继续；方糖当天免费额度用完就顺延到第二天，直到成功连发满 3 天。</small></div>
 <div class="modalwrap" id="domain_modal"><div class="modal"><h3 id="dm_title"></h3><p id="dm_text"></p>
 <div class="mbtns"><button class="ghost" onclick="closeDomainModal(false)">取消</button><button id="dm_ok" onclick="closeDomainModal(true)"></button></div></div></div>
+<div class="domcard" id="group_card"><h2>首页分组</h2>
+<div class="grouplabels">
+<div id="s_gl_oracle_wrap" style="display:none"><label>首页分组名 · 甲骨文组</label><input id="s_gl_oracle" type="text" maxlength="32" placeholder="甲骨文 Oracle"></div>
+<div id="s_gl_aws_wrap" style="display:none"><label>首页分组名 · AWS 组</label><input id="s_gl_aws" type="text" maxlength="32" placeholder="AWS"></div>
+<div><label>首页分组名 · 普通组</label><input id="s_gl_vps" type="text" maxlength="32" placeholder="普通 VPS"></div>
+</div>
+<button onclick="saveGroupLabels()">保存分组名</button>
+<div class="cgtitle">自定义分组</div><div id="custom_groups"></div>
+<button type="button" class="addgroup" onclick="openGroupSheet(-1)">＋ 新增分组</button>
+<div class="groupmsg" id="group_msg"></div>
+<small>首页点「按种类」时按分组名显示（甲骨文 / AWS 分组名只在有对应服务器时出现，其他服务器自动归普通组），清空保存恢复默认名。自定义分组里的服务器不再进上面三组，删组后自动回原分组；每组内部可长按拖动排序。旧版没有网页设置页，分组在这里改，分组和组内顺序存面板服务端，电脑手机一致。</small></div>
 </div>
 <div id="viewDetail" class="view"></div>
 <div id="viewCompare" class="view"></div>
+<div class="datewrap" id="group_wrap" onclick="if(event.target===this)closeGroupSheet()"><div class="datesheet" role="dialog" aria-modal="true" aria-labelledby="group_title">
+<div class="datehandle"></div>
+<div class="datehead"><h3 id="group_title">新增分组</h3><button type="button" class="datecancel" onclick="closeGroupSheet()">取消</button></div>
+<div class="datesub">勾选哪几台服务器放进这一组；已在别的自定义组里的，勾选后会移到这一组。</div>
+<div class="groupnamefield"><label>分组名</label><input id="group_name" maxlength="32" placeholder="如：主力机"></div>
+<div class="groupsearch"><span>⌕</span><input id="group_search" placeholder="搜索服务器" oninput="renderGroupRows()"></div>
+<div id="group_rows"></div>
+<button type="button" class="groupdone" id="group_done" onclick="confirmGroupSheet()">创建分组（0 台）</button>
+</div></div>
 <div class="datewrap" id="date_wrap" onclick="if(event.target===this)closeDatePicker()"><div class="datesheet" id="date_sheet" role="dialog" aria-modal="true" aria-labelledby="date_title">
 <div class="datehandle" id="date_handle"></div>
 <div class="datehead"><h3 id="date_title">选择日期</h3><button type="button" class="datecancel" onclick="closeDatePicker()">取消</button></div>
@@ -2150,8 +2325,57 @@ function osIcon(os) {
     if (o.indexOf("oracle") >= 0 || o.indexOf("red hat") >= 0 || o.indexOf("rhel") >= 0) return '<svg ' + st + '><circle cx="12" cy="12" r="9.5" fill="none" stroke="#c74634" stroke-width="2.6"/></svg>';
     return '<svg ' + st + '><rect x="5" y="4" width="14" height="11" rx="1.5" fill="#333e4d"/><rect x="6.8" y="5.8" width="10.4" height="7.4" fill="#a8c8e8"/><rect x="3" y="16.5" width="18" height="2.6" rx="1.3" fill="#7a8794"/></svg>';
   }
-function render(servers) {
+/* 首页显示方式：手动顺序（默认，长按拖动的顺序）/ 按种类分组（同步 CF 版
+   v20261229.9-.12）。选择记在本机浏览器；分组名和自定义分组在首页最下面
+   「首页分组」卡里改，服务端随 /api/state 下发。 */
+var homeViewMode = "manual";
+try { if (localStorage.getItem("home_view_mode") === "kind") homeViewMode = "kind"; } catch (e) {}
+var groupLabels = { oracle: "甲骨文 Oracle", aws: "AWS", vps: "普通 VPS" };
+var homeGroups = { custom: [], orders: {} };
+function serverKind(s) {
+  if (s.server_type === "oracle") return "oracle";
+  var t = ((s.provider || "") + " " + (s.name || "") + " " + (s.display_name || "") + " " + (s.id || "")).toLowerCase();
+  if (/(^|[^a-z])aws([^a-z]|$)|amazon|亚马逊/.test(t)) return "aws";
+  return "vps";
+}
+function groupKeyOf(s) {
+  var custom = homeGroups.custom || [];
+  for (var i = 0; i < custom.length; i++)
+    if ((custom[i].members || []).indexOf(s.id) >= 0) return custom[i].id;
+  return serverKind(s);
+}
+function orderInGroup(list, key) {
+  var ord = (homeGroups.orders || {})[key] || [];
+  var rank = {};
+  ord.forEach(function (id, i) { rank[id] = i; });
+  return list.slice().sort(function (a, b) {
+    var ra = rank[a.id] === undefined ? 1e9 : rank[a.id];
+    var rb = rank[b.id] === undefined ? 1e9 : rank[b.id];
+    return ra - rb;
+  });
+}
+var lastRenderArgs = null;
+function setHomeViewMode(m) {
+  homeViewMode = m === "kind" ? "kind" : "manual";
+  try { localStorage.setItem("home_view_mode", homeViewMode); } catch (e) {}
+  if (typeof editMode !== "undefined" && editMode) setEdit(false);
+  if (lastRenderArgs) render(lastRenderArgs[0], lastRenderArgs[1], lastRenderArgs[2]);
+}
+function ipBadgeHtml(s) {
+  var ip4 = s.ip4 || "", ip6 = s.ip6 || "";
+  if (!ip4 && !ip6 && s.ip) { if (String(s.ip).indexOf(":") >= 0) ip6 = s.ip; else ip4 = s.ip; }
+  var ip = ip4 || ip6;
+  if (!ip) return "";
+  var badge = ip4 && ip6 ? '<span class="ipbadge dual" title="IPv4 ' + esc(ip4) + ' · IPv6 ' + esc(ip6) + '">双栈</span>'
+    : ip6 ? '<span class="ipbadge v6">IPv6</span>' : '<span class="ipbadge v4">IPv4</span>';
+  return '<span>IP <b>' + esc(ip) + '</b> ' + badge + '</span>';
+}
+function render(servers, labels, groups) {
   lastServers = servers;
+  lastRenderArgs = [servers, labels, groups];
+  if (groups && typeof groups === "object") homeGroups = { custom: Array.isArray(groups.custom) ? groups.custom : [], orders: groups.orders || {} };
+  if (labels && typeof labels === "object") { for (var gk in groupLabels) { if (labels[gk]) groupLabels[gk] = String(labels[gk]); } }
+  syncGroupCard(servers);
   document.getElementById("clock").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN");
   const onlineN = servers.filter(s => s.online).length;
   let totalUsed = 0; servers.forEach(s => { totalUsed += s.monthly.used || 0; });
@@ -2159,8 +2383,9 @@ function render(servers) {
   document.getElementById("summary").innerHTML =
     "<span>在线 <b>" + onlineN + " / " + servers.length + "</b></span>" +
     "<span>本月总流量 <b>" + fmtTraffic(totalUsed) + "</b></span>" +
-    (near ? "<span>最近到期 <b>" + esc(near.name) + "</b>（" + (near.expire_days < 0 ? "已过期 " + (-near.expire_days) + " 天" : "剩 " + near.expire_days + " 天") + "）</span>" : "");
-  document.getElementById("grid").innerHTML = servers.map(function (s) {
+    (near ? "<span>最近到期 <b>" + esc(near.display_name || near.name || near.id) + "</b>（" + (near.expire_days < 0 ? "已过期 " + (-near.expire_days) + " 天" : "剩 " + near.expire_days + " 天") + "）</span>" : "") +
+    '<span class="viewseg" role="group" aria-label="首页显示方式"><button type="button" class="' + (homeViewMode === "manual" ? "on" : "") + '" onclick="setHomeViewMode(\'manual\')">手动顺序</button><button type="button" class="' + (homeViewMode === "kind" ? "on" : "") + '" onclick="setHomeViewMode(\'kind\')">按种类</button></span>';
+  var cardHtml = function (s, gk) {
     const memPct = s.mem_total ? s.mem_used / s.mem_total * 100 : 0;
     const diskPct = s.disk_total ? s.disk_used / s.disk_total * 100 : 0;
     const modeName = { tx: "仅出站 (Tx)", rx: "仅入站 (Rx)", both: "双向", max: "双向取大" }[s.monthly.mode] || s.monthly.mode;
@@ -2194,7 +2419,7 @@ function render(servers) {
     const flagHtml = s.flag ? s.flag : (s.country && /^[a-z]{2}$/.test(s.country) ? "<img class=flagimg src=https://flagcdn.com/w80/" + s.country + ".png alt=" + s.country.toUpperCase() + ">" : "🖥️");
     const av = [s.arch, s.virt].filter(Boolean).join(" · ");
     const avHtml = av ? '<span class="archvirt"' + (s.os ? "" : ' style="margin-left:0"') + '>' + esc(av) + '</span>' : "";
-    return '<div class="card" data-id="' + s.id + '">' +
+    return '<div class="card" data-id="' + s.id + '" data-group="' + esc(gk || "") + '">' +
       '<div class="head"><span class="flag">' + flagHtml + '</span><span class="dot' + (s.online ? "" : " off") + '"></span>' +
       '<span class="name">' + providerPrefix + esc(s.name || (s.provider ? "" : s.id)) + '</span>' + oracleBadge + archBadge + regionBadge + '<span class="uptime">⏱ ' + fmtUptime(s.uptime_sec) + '</span><span class="grip">⋮⋮</span></div>' +
       ((s.os || av) ? '<div class="osline">' + osIcon(s.os) + esc(s.os) + avHtml + '</div>' : "") +
@@ -2207,7 +2432,7 @@ function render(servers) {
       '<div class="bar"><i class="' + barClass(diskPct) + '" style="width:' + diskPct + '%"></i></div></div>' +
       '<div class="spark">' + sparkSVG(s.spark) + '</div>' +
       '<div class="net"><span>↓ <b>' + fmtSpeed(s.rx_speed) + '</b></span><span>↑ <b>' + fmtSpeed(s.tx_speed) + '</b></span>' +
-      (s.ip ? '<span>IP <b>' + esc(s.ip) + '</b></span>' : "") +
+      ipBadgeHtml(s) +
       '<span style="margin-left:auto">Load <b>' + Number(s.load1).toFixed(2) + '</b> · TCP <b>' + s.tcp + '</b></span></div>' +
       '<div class="month"><span>月流量（' + modeName + '）</span><span><b' + (s.monthly.pct >= 80 ? ' style=\"color:#dd3a2e\"' : '') + '>' + fmtTraffic(s.monthly.used) + ' / ' + fmtTraffic(s.monthly.quota) + ' (' + s.monthly.pct.toFixed(1) + '%)</b> · ' + s.monthly.days_left + ' 天后重置' + (s.monthly.period_tz === 'utc' ? '（UTC）' : '') + '</span></div>' +
       throttleBar(s) +
@@ -2217,7 +2442,20 @@ function render(servers) {
       '<div class="sla"><span class="lab">SLA (24h)</span><div class="blocks">' + blocks + '</div><span class="pct">' + s.sla_pct.toFixed(2) + '%</span></div>' +
       (s.online ? "" : '<div class="off-note">⚠ 已离线或尚未上报</div>') +
       '</div>';
-  }).join("");
+  };
+  if (homeViewMode === "kind") {
+    var sections = [{ key: "oracle", name: groupLabels.oracle }, { key: "aws", name: groupLabels.aws }]
+      .concat((homeGroups.custom || []).map(function (g) { return { key: g.id, name: g.name }; }))
+      .concat([{ key: "vps", name: groupLabels.vps }]);
+    document.getElementById("grid").innerHTML = sections.map(function (sec) {
+      var list = orderInGroup(servers.filter(function (s) { return groupKeyOf(s) === sec.key; }), sec.key);
+      if (!list.length) return "";
+      return '<div class="grouphead" data-group="' + esc(sec.key) + '">' + esc(sec.name || sec.key) + '<small>' + list.length + ' 台</small></div>' +
+        list.map(function (s) { return cardHtml(s, sec.key); }).join("");
+    }).join("");
+  } else {
+    document.getElementById("grid").innerHTML = servers.map(cardHtml).join("");
+  }
 }
 function renderEvents(list) {
   const box = document.getElementById("events");
@@ -2284,14 +2522,14 @@ function renderPairing(list) {
 }
 function tick() {
   if (editMode || curView !== "home") return;
-  fetch("/api/state").then(r => r.json()).then(render).catch(function () {});
+  fetch("/api/state").then(r => r.json()).then(function (d) { render(d.servers || [], d.group_labels, d.home_groups); }).catch(function () {});
   fetch("/api/events").then(r => r.json()).then(renderEvents).catch(function () {});
   fetch("/api/pairing").then(r => r.json()).then(renderPairing).catch(function () {});
 }
 var editMode = false;
 var dragEl = null, dragMoved = false, dragX0 = 0, dragDx = 0, dragY0 = 0, dragDy = 0, ph = null;
 var longTimer = null, pendingCard = null, pendingX = 0, pendingY = 0, pendingPid = null;
-var dragPid = null, dragTapExit = false, activePointers = {}, activePointerCount = 0, suppressCardClickUntil = 0;
+var dragPid = null, dragGroup = "", dragTapExit = false, activePointers = {}, activePointerCount = 0, suppressCardClickUntil = 0;
 function cancelPendingDrag() { if (longTimer) { clearTimeout(longTimer); longTimer = null; } pendingCard = null; pendingPid = null; }
 function cancelSortGesture() { cancelPendingDrag(); if (dragEl) endDrag(false); }
 function trackPointer(e) { if (!activePointers[e.pointerId]) { activePointers[e.pointerId] = true; activePointerCount++; } if (activePointerCount > 1) cancelSortGesture(); return activePointerCount; }
@@ -2302,6 +2540,8 @@ function setEdit(on) {
   document.body.classList.toggle("editing", on);
   var b = document.getElementById("sortBtn");
   b.textContent = on ? "完成" : "排序";
+  var sb = document.querySelector("#sortbar span");
+  if (sb) sb.textContent = homeViewMode === "kind" ? "在本组内拖动卡片调整顺序（拖不出组），松手自动保存；点任意卡片退出" : "长按拖动卡片调整顺序，松手自动保存，单点任意卡片退出";
   b.classList.toggle("done", on);
   if (!on) tick();
 }
@@ -2309,11 +2549,18 @@ document.getElementById("sortBtn").addEventListener("click", function () { setEd
 document.getElementById("sortExit").addEventListener("click", function () { setEdit(false); });
 document.addEventListener("click", function (e) { if (!editMode) return; if (e.target.closest(".card, button, a")) return; setEdit(false); });
 function saveOrder() {
+  if (homeViewMode === "kind" && dragGroup) {
+    var gids = Array.prototype.map.call(document.querySelectorAll('#grid .card[data-group="' + dragGroup + '"]'), function (c) { return c.getAttribute("data-id"); });
+    homeGroups.orders = homeGroups.orders || {};
+    homeGroups.orders[dragGroup] = gids;
+    fetch("/api/group-order", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ group: dragGroup, order: gids }) }).catch(function () {});
+    return;
+  }
   var ids = Array.prototype.map.call(document.querySelectorAll("#grid .card"), function (c) { return c.getAttribute("data-id"); });
   fetch("/api/order", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ order: ids }) }).catch(function () {});
 }
 function startDrag(c, x, y, pid) {
-  dragEl = c; dragPid = pid; dragX0 = x; dragDx = 0; dragY0 = y; dragDy = 0; dragMoved = false;
+  dragEl = c; dragPid = pid; dragGroup = c.getAttribute("data-group") || ""; dragX0 = x; dragDx = 0; dragY0 = y; dragDy = 0; dragMoved = false;
   var r = c.getBoundingClientRect();
   var g = gridEl.getBoundingClientRect();
   ph = document.createElement("div");
@@ -2339,6 +2586,7 @@ function dropTarget(x, y) {
   for (var i = 0; i < kids.length; i++) {
     var k = kids[i];
     if (k === dragEl || k === ph) continue;
+    if (homeViewMode === "kind" && (!k.classList || !k.classList.contains("card") || k.getAttribute("data-group") !== dragGroup)) continue;
     var r = k.getBoundingClientRect();
     var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
     var d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
@@ -2355,6 +2603,7 @@ function dropTarget(x, y) {
     for (var i = 0; i < kids.length; i++) {
       var k2 = kids[i];
       if (k2 === dragEl || k2 === ph || k2 === best) continue;
+      if (homeViewMode === "kind" && (!k2.classList || !k2.classList.contains("card") || k2.getAttribute("data-group") !== dragGroup)) continue;
       var r2 = k2.getBoundingClientRect();
       if (Math.abs(r2.top - r.top) < 10) { multi = true; break; }
     }
@@ -2935,7 +3184,7 @@ document.addEventListener("touchstart", function (e) {
                 samples: [{ x: t.clientX, t: Date.now() }] };
   /* 首页露出前先刷新成最新数据；编辑排序中不动，避免打断拖动状态 */
   if (!editMode) {
-    fetch("/api/state").then(function (r) { return r.json(); }).then(function (d) { if (!editMode) render(d); }).catch(function () {});
+    fetch("/api/state").then(function (r) { return r.json(); }).then(function (d) { if (!editMode) render(d.servers || [], d.group_labels, d.home_groups); }).catch(function () {});
     fetch("/api/events").then(function (r) { return r.json(); }).then(renderEvents).catch(function () {});
     fetch("/api/pairing").then(function (r) { return r.json(); }).then(renderPairing).catch(function () {});
   }
@@ -3174,6 +3423,140 @@ function loadDomains() {
   fetch("/api/domain-reminders").then(function (r) { return r.json(); })
     .then(function (d) { renderDomains(d.domain_reminders); }).catch(function () {});
 }
+/* 首页分组卡（旧版没有网页设置页，放首页最下面，和域名卡一样）：
+   分组名保存、自定义分组增删改、选服务器弹层。甲骨文/AWS 分组名栏
+   只在有对应服务器时显示（判定和首页按种类一致），隐藏时输入框还在
+   页面里，保存不会清掉以前填好的名字。5 秒刷新只在数据变了且没在
+   卡里打字时才重画，不打断输入。 */
+var groupCardSig = "";
+function groupMsg(text, err) {
+  var m = document.getElementById("group_msg");
+  if (m) { m.textContent = text || ""; m.className = "groupmsg" + (err ? " err" : ""); }
+}
+function groupPost(path, body) {
+  return fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+    .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || "保存失败"); return d; }); });
+}
+function syncGroupCard(servers) {
+  var card = document.getElementById("group_card");
+  if (!card) return;
+  var sig = JSON.stringify([groupLabels, homeGroups,
+    (servers || []).map(function (s) { return [s.id, s.display_name || s.name || s.id, serverKind(s)]; })]);
+  if (sig === groupCardSig) return;
+  var ae = document.activeElement;
+  if (ae && card.contains(ae) && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) return;
+  if (document.getElementById("group_wrap").className.indexOf("show") >= 0) return;
+  groupCardSig = sig;
+  document.getElementById("s_gl_oracle").value = groupLabels.oracle || "";
+  document.getElementById("s_gl_aws").value = groupLabels.aws || "";
+  document.getElementById("s_gl_vps").value = groupLabels.vps || "";
+  document.getElementById("s_gl_oracle_wrap").style.display =
+    (servers || []).some(function (s) { return serverKind(s) === "oracle"; }) ? "" : "none";
+  document.getElementById("s_gl_aws_wrap").style.display =
+    (servers || []).some(function (s) { return serverKind(s) === "aws"; }) ? "" : "none";
+  renderCustomGroups();
+}
+function renderCustomGroups() {
+  var box = document.getElementById("custom_groups");
+  if (!box) return;
+  var list = homeGroups.custom || [];
+  box.innerHTML = list.length ? list.map(function (g, i) {
+    return '<div class="cgrow"><input type="text" value="' + esc(g.name) + '" maxlength="32" aria-label="分组名" onchange="renameGroup(' + i + ',this.value)">' +
+      '<button type="button" class="ghost" onclick="openGroupSheet(' + i + ')">选服务器（' + (g.members || []).length + ' 台）</button>' +
+      '<button type="button" class="danger" onclick="deleteGroup(' + i + ')">删除</button></div>';
+  }).join("") : "<small>还没有自定义分组，点下面「＋ 新增分组」建一个。</small>";
+}
+function saveGroupLabels() {
+  var labels = {
+    oracle: document.getElementById("s_gl_oracle").value,
+    aws: document.getElementById("s_gl_aws").value,
+    vps: document.getElementById("s_gl_vps").value
+  };
+  groupPost("/api/settings/group-labels", { group_labels: labels }).then(function (d) {
+    if (d.group_labels) groupLabels = d.group_labels;
+    groupCardSig = "";
+    groupMsg("分组名已保存，首页「按种类」里看");
+    if (lastRenderArgs) render(lastRenderArgs[0], groupLabels, homeGroups);
+  }).catch(function (e) { groupMsg(e.message, 1); });
+}
+function saveGroups(okText) {
+  groupPost("/api/settings/groups", { home_groups: homeGroups }).then(function (d) {
+    if (d.home_groups) homeGroups = d.home_groups;
+    groupCardSig = "";
+    groupMsg(okText || "分组已保存");
+    if (lastRenderArgs) render(lastRenderArgs[0], groupLabels, homeGroups);
+  }).catch(function (e) { groupMsg(e.message, 1); tick(); });
+}
+function renameGroup(i, name) {
+  var g = (homeGroups.custom || [])[i];
+  if (!g) return;
+  name = String(name || "").replace(/\s+/g, " ").trim().slice(0, 32);
+  if (!name) { groupMsg("分组名不能为空", 1); renderCustomGroups(); return; }
+  g.name = name;
+  saveGroups("分组名已保存");
+}
+function deleteGroup(i) {
+  var g = (homeGroups.custom || [])[i];
+  if (!g) return;
+  if (!confirm("删除分组「" + g.name + "」？组里的服务器会回到原来的自动分组。")) return;
+  homeGroups.custom.splice(i, 1);
+  saveGroups("分组已删除，服务器已回原分组");
+}
+var groupPick = { idx: -1, sel: {} };
+function openGroupSheet(idx) {
+  var g = idx >= 0 ? (homeGroups.custom || [])[idx] : null;
+  groupPick = { idx: idx, sel: {} };
+  (g ? (g.members || []) : []).forEach(function (id) { groupPick.sel[id] = 1; });
+  document.getElementById("group_title").textContent = g ? ("选服务器 · " + g.name) : "新增分组";
+  document.getElementById("group_name").value = g ? g.name : "";
+  document.getElementById("group_search").value = "";
+  renderGroupRows();
+  document.getElementById("group_wrap").className = "datewrap show";
+  document.body.style.overflow = "hidden";
+}
+function closeGroupSheet() {
+  document.getElementById("group_wrap").className = "datewrap";
+  document.body.style.overflow = "";
+}
+function renderGroupRows() {
+  var q = String(document.getElementById("group_search").value || "").trim().toLowerCase();
+  var rows = (lastServers || []).filter(function (sv) {
+    return !q || ((sv.display_name || sv.name || sv.id) + " " + sv.id).toLowerCase().indexOf(q) >= 0;
+  });
+  document.getElementById("group_rows").innerHTML = rows.length ? rows.map(function (sv) {
+    var on = !!groupPick.sel[sv.id];
+    var suffix = String(sv.name || "").trim() ? "（" + esc(sv.id) + "）" : "";
+    return '<button type="button" class="grouprow" onclick="toggleGroupPick(\'' + esc(sv.id) + '\')"><span class="gname">' +
+      esc(sv.display_name || sv.name || sv.id) + suffix + '</span><span class="gcheck">' + (on ? "✓" : "") + "</span></button>";
+  }).join("") : "<small>没有符合的服务器</small>";
+  var n = Object.keys(groupPick.sel).length;
+  document.getElementById("group_done").textContent = (groupPick.idx >= 0 ? "完成" : "创建分组") + "（" + n + " 台）";
+}
+function toggleGroupPick(id) {
+  if (groupPick.sel[id]) delete groupPick.sel[id]; else groupPick.sel[id] = 1;
+  renderGroupRows();
+}
+function confirmGroupSheet() {
+  var name = String(document.getElementById("group_name").value || "").replace(/\s+/g, " ").trim().slice(0, 32);
+  if (!name) { groupMsg("先填分组名", 1); document.getElementById("group_name").focus(); return; }
+  var members = Object.keys(groupPick.sel);
+  homeGroups.custom = homeGroups.custom || [];
+  homeGroups.custom.forEach(function (g, i) {
+    if (i !== groupPick.idx) g.members = (g.members || []).filter(function (id) { return members.indexOf(id) < 0; });
+  });
+  if (groupPick.idx >= 0) {
+    homeGroups.custom[groupPick.idx].name = name;
+    homeGroups.custom[groupPick.idx].members = members;
+  } else {
+    homeGroups.custom.push({ id: "g" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7), name: name, members: members });
+  }
+  closeGroupSheet();
+  saveGroups(groupPick.idx >= 0 ? "分组已保存" : "分组已创建，首页「按种类」里看");
+}
+document.addEventListener("keydown", function (ev) {
+  if (ev.key === "Escape" && document.getElementById("group_wrap").className.indexOf("show") >= 0) closeGroupSheet();
+});
+
 loadDomains();
 
 </script>
@@ -3370,7 +3753,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._need_auth()
             now = int(time.time())
             sync_ip_geo_async(self.cfg)
-            data = [server_view(s, now, i) for i, s in enumerate(self.cfg.get("servers", []))]
+            data = {"servers": [server_view(s, now, i) for i, s in enumerate(self.cfg.get("servers", []))],
+                    "group_labels": group_labels_of(self.cfg),
+                    "home_groups": home_groups_of(self.cfg)}
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -3687,6 +4072,66 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return self._send_json({"error": "保存失败"}, 500)
             return self._send_json({"ok": True, "domain_reminders": domain_view(self.cfg)})
+        if path in ("/api/group-order", "/api/settings/groups", "/api/settings/group-labels"):
+            if not self._auth_ok():
+                return self._need_auth()
+            if not self._same_origin():
+                return self._send_json({"error": "请求来源不对"}, 403)
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("not an object")
+            except Exception:
+                return self._send_json({"error": "请求格式不对"}, 400)
+            ids = {s.get("id") for s in self.cfg.get("servers", [])}
+            if path == "/api/settings/group-labels":
+                if not isinstance(data.get("group_labels"), dict):
+                    return self._send_json({"error": "分组名格式不对"}, 400)
+                labels = group_labels_of({"group_labels": data["group_labels"]})
+                self.cfg["group_labels"] = labels
+                try:
+                    save_config(self.cfg)
+                except Exception:
+                    return self._send_json({"error": "保存失败"}, 500)
+                return self._send_json({"ok": True, "group_labels": labels})
+            if path == "/api/group-order":
+                # 按种类视图的组内手动顺序：每组独立，不动手动顺序。
+                group = str(data.get("group") or "")
+                order = data.get("order")
+                if not isinstance(order, list):
+                    return self._send_json({"status": "error"}, 400)
+                order = [str(x) for x in order]
+                groups = normalize_home_groups(self.cfg.get("home_groups") or {}, ids)
+                if group not in DEFAULT_GROUP_LABELS and not any(g["id"] == group for g in groups["custom"]):
+                    return self._send_json({"status": "error"}, 400)
+                if len(set(order)) != len(order) or not all(i in ids for i in order):
+                    return self._send_json({"status": "error"}, 400)
+                if order:
+                    groups["orders"][group] = order
+                else:
+                    groups["orders"].pop(group, None)
+                self.cfg["home_groups"] = groups
+                try:
+                    save_config(self.cfg)
+                except Exception:
+                    return self._send_json({"status": "error"}, 500)
+                return self._send_json({"status": "ok", "home_groups": groups})
+            # /api/settings/groups：保存自定义分组，保留存活组的组内顺序。
+            if not isinstance(data.get("home_groups"), dict):
+                return self._send_json({"error": "分组格式不对"}, 400)
+            prev = normalize_home_groups(self.cfg.get("home_groups") or {}, ids)
+            groups = normalize_home_groups(data["home_groups"], ids)
+            for k, v in prev["orders"].items():
+                if k not in groups["orders"] and (k in DEFAULT_GROUP_LABELS
+                        or any(g["id"] == k for g in groups["custom"])):
+                    groups["orders"][k] = v
+            self.cfg["home_groups"] = groups
+            try:
+                save_config(self.cfg)
+            except Exception:
+                return self._send_json({"error": "保存失败"}, 500)
+            return self._send_json({"ok": True, "home_groups": groups})
         if path == "/api/order":
             if not self._auth_ok():
                 return self._need_auth()
