@@ -36,7 +36,7 @@ UPDATER_PATH = os.path.join(BASE, "updater.sh")
 UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
 
 # 版本号单一出处（定版号待父级统一通知后改这一处 + README/setup 菜单）
-PANEL_VERSION = "v20261230.35"
+PANEL_VERSION = "v20261230.36"
 
 LOCK = threading.Lock()
 STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
@@ -2095,9 +2095,9 @@ def plan_info_from_url(raw_url):
 
 
 def restock_message(plan, now_sec):
-    lines = ["🔔 补货提醒：%s 有货了" % plan["name"]]
+    lines = ["🔔 VPS到货：%s" % plan["name"]]
     if plan.get("note"):
-        lines.append(plan["note"])
+        lines.append("机房/配置：%s" % plan["note"])
     if plan.get("price") is not None:
         lines.append("价格：$%s/年" % plan["price"])
     if plan.get("coupon"):
@@ -2105,8 +2105,8 @@ def restock_message(plan, now_sec):
                                       "（%s）" % plan["coupon_note"] if plan.get("coupon_note") else ""))
     link = plan.get("order_url") or plan.get("stock_url")
     if link:
-        lines.append("下单：%s" % link)
-    lines.append("检查时间：%s（北京时间）" % beijing_stamp(now_sec))
+        lines.append("下单链接：%s" % link)
+    lines.append("时间：%s（北京时间）" % beijing_stamp(now_sec))
     return "\n".join(lines)
 
 
