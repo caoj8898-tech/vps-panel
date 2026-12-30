@@ -85,17 +85,21 @@ Vps Panel —— 轻量服务器监控面板（服务端）
 """
 import base64
 import calendar
+import copy
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -108,6 +112,9 @@ LATEST_PATH = os.path.join(BASE, "latest.json")
 AGENT_DL_PATH = os.path.join(BASE, "agent.sh")
 UPDATER_PATH = os.path.join(BASE, "updater.sh")
 UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
+
+# 版本号单一出处（定版号待父级统一通知后改这一处 + README/setup 菜单）
+PANEL_VERSION = "v20261230.35"
 
 LOCK = threading.Lock()
 STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
@@ -1210,12 +1217,1636 @@ def _safe_send(fn, text):
         return False
 
 
+# ---------- 补货提醒（同步 CF 版，磁盘识别含修复版逻辑） ----------
+# 只在售罄 -> 有货跳变时通知；优惠码只在添加自动获取和上架时搜，
+# 平时轮次只判库存。判定兜底链：面板直抓（被拦换指纹重试）-> 下单页
+# -> 备用分类页（按套餐名窗口）-> 聚合站 alt_url（3 天时效门）-> 探针
+# 代查（最多 3 台轮换）。抓取上限：8 秒 / 512KB / 跳转逐跳校验拒内网。
+RESTOCK_MAX_PLANS = 20
+RESTOCK_MIN_INTERVAL = 5
+RESTOCK_MAX_INTERVAL = 120
+RESTOCK_DEFAULT_INTERVAL = 20
+RESTOCK_MANUAL_MIN_GAP_SEC = 60
+RESTOCK_FETCH_TIMEOUT_SEC = 8
+RESTOCK_MAX_BYTES = 512 * 1024
+RESTOCK_MAX_REDIRECTS = 3
+FETCH_ROTATE_SEC = 140
+FETCH_TASK_TTL_SEC = 900
+ALT_MAX_AGE_DAYS = 3
+_RESTOCK_LOCK = threading.Lock()
+
+DEFAULT_RESTOCK_PLANS = [
+    {"id": "seed-gc-la", "name": "绿云 BudgetKVMLA-2", "note": "洛杉矶 · 2核4G · 35G SSD · 4TB/月", "price": 25,
+     "stock_url": "https://stock.pickmyvps.com/store/greencloud/budgetkvmla-2-dyt43ywoot",
+     "order_url": "https://greencloudvps.com/billing/cart.php?a=add&pid=1587",
+     "fallback_url": "https://greencloudvps.com/billing/store/budget-kvm-sale"},
+    {"id": "seed-gc-sjc", "name": "绿云 BudgetKVMSJC-2", "note": "圣何塞 · 2核4G · 35G SSD · 4TB/月", "price": 25,
+     "stock_url": "https://stock.pickmyvps.com/store/greencloud/budgetkvmsjc-2-p24b8l6n4u",
+     "order_url": "https://greencloudvps.com/billing/cart.php?a=add&pid=837",
+     "fallback_url": "https://greencloudvps.com/billing/store/budget-kvm-sale"},
+    {"id": "seed-gc-az", "name": "绿云 BudgetKVMAZ-2", "note": "凤凰城 · 2核4G · 35G SSD · 4TB/月", "price": 25,
+     "stock_url": "https://stock.pickmyvps.com/store/greencloud/budgetkvmaz-2-wo17t2h5c7",
+     "order_url": "https://greencloudvps.com/billing/store/budget-kvm-sale"},
+    {"id": "seed-ssw-west", "name": "SoftShellWeb USA-West-S2", "note": "圣何塞 · 2核2G · 40G SSD · 3TB/月", "price": 21.95,
+     "stock_url": "https://softshellweb.com/client/store/summer-mega-sale-2025",
+     "order_url": "https://softshellweb.com/client/store/summer-mega-sale-2025"},
+    {"id": "seed-ssw-china", "name": "SoftShellWeb USA-China-S2", "note": "圣何塞中国优化 · 2核2G · 40G SSD · 2TB/月", "price": 23.95,
+     "stock_url": "https://softshellweb.com/client/store/summer-mega-sale-2025",
+     "order_url": "https://softshellweb.com/client/store/summer-mega-sale-2025"},
+    {"id": "seed-rn-bf", "name": "RackNerd 黑五 1GB", "note": "多机房 · 1核1G · 20G SSD · 3TB/月", "price": 15.98,
+     "stock_url": "https://my.racknerd.com/cart.php?a=add&pid=968",
+     "order_url": "https://my.racknerd.com/cart.php?a=add&pid=968"},
+    {"id": "seed-tna", "name": "TNAHosting SSD KVM 1GB", "note": "芝加哥 · 2核1G · 30G SSD · 15TB/月", "price": 16,
+     "stock_url": "https://tnahosting.net/billing/index.php/store/kvm-ssd/ssd-kvm-1gb",
+     "order_url": "https://tnahosting.net/billing/index.php/store/kvm-ssd/ssd-kvm-1gb",
+     "fallback_url": "https://tnahosting.net/billing/index.php/store/kvm-ssd",
+     "alt_url": "https://crowsnest.network/plan/tnahosting/ssd-kvm-1gb/"},
+]
+
+
+def _clean_text(v, maxlen):
+    return str(v if v is not None else "").strip()[:maxlen]
+
+
+def _clean_price(v):
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return None
+    if n != n or n in (float("inf"), float("-inf")) or not (0 < n <= 100000):
+        return None
+    return round(n * 100) / 100
+
+
+def _clean_int(v):
+    try:
+        return max(0, int(float(v or 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def normalize_restock_plan(p):
+    if not isinstance(p, dict):
+        return None
+    pid = _clean_text(p.get("id"), 64)
+    name = _clean_text(p.get("name"), 120)
+    stock_url = _clean_text(p.get("stock_url"), 600)
+    if not pid or not name or not stock_url:
+        return None
+    seed = next((d for d in DEFAULT_RESTOCK_PLANS if d["id"] == pid), {})
+    status = p.get("status") if p.get("status") in ("in", "out", "unknown") else "unknown"
+    acked = p.get("acked") is True
+    return {
+        "id": pid, "name": name,
+        "note": _clean_text(p.get("note"), 200),
+        "price": _clean_price(p.get("price")),
+        "stock_url": stock_url,
+        "order_url": _clean_text(p.get("order_url"), 600),
+        "fallback_url": _clean_text(p.get("fallback_url"), 600) or seed.get("fallback_url", ""),
+        "alt_url": _clean_text(p.get("alt_url"), 600) or seed.get("alt_url", ""),
+        "enabled": p.get("enabled") is not False,
+        "status": status,
+        "last_result": p.get("last_result") if p.get("last_result") in ("in", "out", "unknown", "") else "",
+        "last_checked_at": _clean_int(p.get("last_checked_at")),
+        "coupon": _clean_text(p.get("coupon"), 64),
+        "coupon_note": _clean_text(p.get("coupon_note"), 200),
+        "coupon_at": _clean_int(p.get("coupon_at")),
+        "acked": acked,
+        # unseen 服务端存：首页按钮变绿保持，逐行点新货标记确认才恢复；
+        # 旧数据已在有货且没确认过的补 unseen 一次。
+        "unseen": p.get("unseen") is True or (status == "in" and not acked),
+        "last_error": _clean_text(p.get("last_error"), 300),
+        "last_diag": _clean_text(p.get("last_diag"), 300),
+    }
+
+
+def normalize_restock(raw):
+    v = raw
+    if isinstance(v, str):
+        try:
+            v = json.loads(v or "{}")
+        except Exception:
+            v = {}
+    if not isinstance(v, dict):
+        v = {}
+    plans, seen = [], set()
+    for p in v.get("plans") if isinstance(v.get("plans"), list) else []:
+        np = normalize_restock_plan(p)
+        if np and np["id"] not in seen:
+            seen.add(np["id"])
+            plans.append(np)
+    plans = plans[:RESTOCK_MAX_PLANS]
+    seeded = v.get("seeded") is True or bool(plans)
+    if not seeded:
+        # 首次使用预置 7 档（删掉不复活，seeded 标记保证）；初始售罄，
+        # 第一次见到有货就是补货跳变并通知。
+        plans = [normalize_restock_plan(dict(d, enabled=True, status="out", last_result="",
+                                             last_checked_at=0, coupon="", coupon_note="", coupon_at=0))
+                 for d in DEFAULT_RESTOCK_PLANS]
+    try:
+        interval = int(v.get("interval_min"))
+    except (TypeError, ValueError):
+        interval = RESTOCK_DEFAULT_INTERVAL
+    probe_tasks = []
+    for t in v.get("probe_tasks") if isinstance(v.get("probe_tasks"), list) else []:
+        if not isinstance(t, dict):
+            continue
+        urls = [_clean_text(u, 600) for u in (t.get("urls") or []) if validate_public_url(u)["ok"]][:4]
+        if not _clean_text(t.get("plan_id"), 64) or not urls or not _clean_text(t.get("nonce"), 64):
+            continue
+        probe_tasks.append({
+            "plan_id": _clean_text(t.get("plan_id"), 64), "name": _clean_text(t.get("name"), 120),
+            "urls": urls, "nonce": _clean_text(t.get("nonce"), 64),
+            "queued_at": _clean_int(t.get("queued_at")),
+            "assigned_to": _clean_text(t.get("assigned_to"), 64),
+            "assigned_at": _clean_int(t.get("assigned_at")),
+            "tried": [_clean_text(x, 64) for x in (t.get("tried") or []) if _clean_text(x, 64)][:8],
+        })
+    fetch_tasks = []
+    for t in v.get("fetch_tasks") if isinstance(v.get("fetch_tasks"), list) else []:
+        if not isinstance(t, dict):
+            continue
+        url = _clean_text(t.get("url"), 600)
+        if not _clean_text(t.get("nonce"), 64) or not validate_public_url(url)["ok"]:
+            continue
+        fetch_tasks.append({
+            "url": url, "nonce": _clean_text(t.get("nonce"), 64),
+            "queued_at": _clean_int(t.get("queued_at")),
+            "assigned_to": _clean_text(t.get("assigned_to"), 64),
+            "assigned_at": _clean_int(t.get("assigned_at")),
+            "tried": [_clean_text(x, 64) for x in (t.get("tried") or []) if _clean_text(x, 64)][:8],
+            "rotations": _clean_int(t.get("rotations")),
+            "result": t.get("result") if isinstance(t.get("result"), dict) else None,
+        })
+    return {
+        "enabled": v.get("enabled") is not False,
+        "interval_min": min(RESTOCK_MAX_INTERVAL, max(RESTOCK_MIN_INTERVAL, interval)),
+        "seeded": True,
+        "last_check_at": _clean_int(v.get("last_check_at")),
+        "last_manual_check_at": _clean_int(v.get("last_manual_check_at")),
+        "probe_tasks": probe_tasks[:RESTOCK_MAX_PLANS],
+        "fetch_tasks": fetch_tasks[:4],
+        "plans": plans,
+    }
+
+
+def restock_cfg(cfg, persist=False):
+    before = json.dumps(cfg.get("restock"), sort_keys=True, ensure_ascii=False)
+    out = normalize_restock(cfg.get("restock"))
+    cfg["restock"] = out
+    if persist and json.dumps(out, sort_keys=True, ensure_ascii=False) != before:
+        try:
+            save_config(cfg)
+        except Exception:
+            pass
+    return out
+
+
+def restock_view(rcfg, now_sec):
+    nxt = rcfg["last_check_at"] + rcfg["interval_min"] * 60 if (rcfg["enabled"] and rcfg["last_check_at"]) \
+        else (now_sec if rcfg["enabled"] else 0)
+    out = dict(rcfg)
+    out["next_check_at"] = nxt
+    out["max_plans"] = RESTOCK_MAX_PLANS
+    out["unseen_count"] = sum(1 for p in rcfg["plans"] if p["unseen"])
+    return out
+
+
+def beijing_stamp(now_sec):
+    return _beijing_now(now_sec).strftime("%Y-%m-%d %H:%M")
+
+
+def monitor_paused(cfg):
+    # 旧版没有 CF 版监控总开关；只认导入/配置里已有的暂停标记显示
+    # 「已暂停」，不新增暂停开关（差异清单注明）。
+    v = cfg.get("monitor_paused")
+    if v is True or v == 1 or v == "1":
+        return True
+    m = cfg.get("monitor")
+    return isinstance(m, dict) and m.get("paused") is True
+
+
+# ---- SSRF 防护：只抓公网 http/https，拒内网/带账号密码，跳转逐跳校验 ----
+def validate_public_url(raw):
+    try:
+        u = urllib.parse.urlparse(str(raw or "").strip())
+        host = (u.hostname or "").lower()
+        _port = u.port  # 格式不对的端口在这里抛错
+    except Exception:
+        return {"ok": False, "error": "地址格式不对"}
+    if u.scheme not in ("http", "https"):
+        return {"ok": False, "error": "只支持 http/https 地址"}
+    if u.username or u.password:
+        return {"ok": False, "error": "地址里不能带账号密码"}
+    if not host or host == "localhost" or host.endswith(".local") or host.endswith(".internal") \
+            or ("." not in host and ":" not in host):
+        return {"ok": False, "error": "这个地址不像是公网地址"}
+    m = re.fullmatch(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})", host)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        priv = a == 0 or a == 10 or a == 127 or a >= 224 or (a == 169 and b == 254) \
+            or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168) \
+            or (a == 100 and 64 <= b <= 127) or (a == 198 and b in (18, 19)) or (a == 192 and b == 0)
+        if priv:
+            return {"ok": False, "error": "内网地址不能抓"}
+    if ":" in host:
+        h = host
+        if h in ("::1", "::") or h.startswith(("fe8", "fe9", "fea", "feb", "fc", "fd")) \
+                or h.startswith(("::ffff:127.", "::ffff:10.", "::ffff:192.168.")):
+            return {"ok": False, "error": "内网地址不能抓"}
+    return {"ok": True, "url": urllib.parse.urlunparse(u)}
+
+
+_PRIVATE_NETS = [ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16",
+    "100.64.0.0/10", "0.0.0.0/8", "224.0.0.0/4", "::1/128", "fe80::/10", "fc00::/7")]
+
+
+def _host_resolves_public(host):
+    """域名解析到内网就拒（防 DNS 指向内网）。198.18/15 是部分代理
+    DNS 的 fake-IP 段，不在此列，免得整类环境探针/直抓全失效。"""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except Exception:
+            return False
+        if any(ip in net for net in _PRIVATE_NETS):
+            return False
+    return True
+
+
+def is_challenge_page(text):
+    t = str(text or "")[:20000].lower()
+    return any(k in t for k in ("just a moment", "one moment, please", "one moment please",
+                                "请稍候", "attention required", "cf-challenge", "challenge-platform",
+                                "verify you are human", "checking your browser",
+                                "enable javascript and cookies"))
+
+
+_UA_MOBILE = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+_UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _real_fetch(url, ua, accept_lang):
+    """真实抓取一跳：不自动跟跳转（上层逐跳校验）。返回 dict。"""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": ua, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        "Accept-Language": accept_lang})
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(req, timeout=RESTOCK_FETCH_TIMEOUT_SEC) as r:
+            body = r.read(RESTOCK_MAX_BYTES + 1)[:RESTOCK_MAX_BYTES]
+            return {"status": int(r.status or 0), "headers": r.headers,
+                    "text": body.decode("utf-8", "replace")}
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(RESTOCK_MAX_BYTES + 1)[:RESTOCK_MAX_BYTES]
+            text = body.decode("utf-8", "replace")
+        except Exception:
+            text = ""
+        return {"status": int(e.code or 0), "headers": e.headers, "text": text}
+
+
+def fetch_stock_page(raw_url, fetch_fn=None):
+    """抓一页：被拦（401/403/429/503 或人机验证页）换桌面指纹重试一次。
+    fetch_fn(url, ua, lang) 可注入便于测试，返回 {status, headers, text}。"""
+    first = _fetch_stock_once(raw_url, _UA_MOBILE, "zh-CN,zh;q=0.9,en;q=0.8", fetch_fn)
+    if first["ok"] or not first.get("blocked"):
+        return first
+    second = _fetch_stock_once(raw_url, _UA_DESKTOP, "en-US,en;q=0.9", fetch_fn)
+    return second if second["ok"] else first
+
+
+def _fetch_stock_once(raw_url, ua, accept_lang, fetch_fn):
+    cur = validate_public_url(raw_url)
+    if not cur["ok"]:
+        return {"ok": False, "error": cur["error"], "text": "", "final_url": ""}
+    url = cur["url"]
+    for hop in range(RESTOCK_MAX_REDIRECTS + 1):
+        if fetch_fn is None:
+            host = (urllib.parse.urlparse(url).hostname or "").lower()
+            if not _host_resolves_public(host):
+                return {"ok": False, "error": "这个地址解析到内网或解析不了，已拒绝",
+                        "text": "", "final_url": url}
+        try:
+            r = (fetch_fn or _real_fetch)(url, ua, accept_lang)
+        except Exception as e:
+            return {"ok": False, "error": "抓取失败：" + str(e)[:80], "text": "", "final_url": url}
+        status = int(r.get("status") or 0)
+        if 300 <= status < 400:
+            headers = r.get("headers") or {}
+            loc = headers.get("Location") or headers.get("location") or ""
+            if not loc or hop == RESTOCK_MAX_REDIRECTS:
+                return {"ok": False, "error": "跳转太多或没有跳转地址", "text": "", "final_url": url}
+            nxt = urllib.parse.urljoin(url, loc)
+            v = validate_public_url(nxt)
+            if not v["ok"]:
+                return {"ok": False, "error": "跳转到了内网地址，已拒绝", "text": "", "final_url": url}
+            url = v["url"]
+            continue
+        if status < 200 or status >= 300:
+            blocked = status in (401, 403, 429, 503)
+            return {"ok": False, "status": status, "blocked": blocked,
+                    "error": "页面被拦截（%d）" % status if blocked else "页面返回 %s" % (status or "未知状态"),
+                    "text": "", "final_url": url}
+        text = str(r.get("text") or "")[:RESTOCK_MAX_BYTES]
+        if is_challenge_page(text):
+            return {"ok": False, "status": status, "blocked": True,
+                    "error": "页面被拦截（人机验证）", "text": "", "final_url": url}
+        return {"ok": True, "status": status, "text": text, "final_url": url}
+    return {"ok": False, "error": "跳转太多", "text": "", "final_url": url}
+
+
+_HTML_ENTITIES = {
+    "nbsp": " ", "mdash": "—", "ndash": "–", "hellip": "…", "middot": "·",
+    "bull": "•", "laquo": "«", "raquo": "»", "lsquo": "‘", "rsquo": "’",
+    "ldquo": "“", "rdquo": "”", "copy": "©", "reg": "®", "trade": "™",
+    "deg": "°", "lt": "<", "gt": ">", "quot": '"', "apos": "'",
+}
+
+
+def decode_html_entities(s):
+    s = str(s or "")
+    s = re.sub(r"&#x([0-9a-f]+);", lambda m: chr(int(m.group(1), 16))
+               if 0 < int(m.group(1), 16) < 0x110000 else " ", s, flags=re.I)
+    s = re.sub(r"&#(\d+);", lambda m: chr(int(m.group(1)))
+               if 0 < int(m.group(1)) < 0x110000 else " ", s)
+    s = re.sub(r"&([a-z]+);", lambda m: _HTML_ENTITIES.get(m.group(1).lower(), m.group(0)), s, flags=re.I)
+    return re.sub(r"&amp;", "&", s, flags=re.I)
+
+
+def html_to_text(html_text):
+    s = re.sub(r"<script[\s\S]*?</script>", " ", str(html_text or ""), flags=re.I)
+    s = re.sub(r"<style[\s\S]*?</style>", " ", s, flags=re.I)
+    s = re.sub(r"<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", decode_html_entities(s)).strip()
+
+
+def page_scan_text(raw):
+    """通用完整扫描（同步 CF .33/.34）：可见文字 + input 数值配对最近
+    前置标题/标签和紧跟单位（CloudCone IPv4 卡 h6+input#ip+IPs）+
+    name/id 与 value、data-*/title/alt/aria-label/placeholder 属性 +
+    script JS/JSON 数据。配置字段扫全页，名称/价格/库存仍只看可见。"""
+    src = str(raw or "")
+    parts = [html_to_text(src)]
+    labels = []
+    for m in re.finditer(r"<(?:h[1-6]|label|legend|th|dt)[^>]*>([\s\S]*?)</(?:h[1-6]|label|legend|th|dt)>", src, re.I):
+        if re.search(r"<(?:input|div|select|textarea)\b", m.group(1), re.I):
+            continue
+        t = html_to_text(m.group(1))
+        if t and len(t) <= 40:
+            labels.append((m.start(), t))
+    for m in re.finditer(r"<input\b[^>]*>", src, re.I):
+        vm = re.search(r"\bvalue\s*=\s*[\"']([^\"']+)[\"']", m.group(0), re.I)
+        if not vm or not vm.group(1).strip():
+            continue
+        label = ""
+        for at, t in labels:
+            if at < m.start() and m.start() - at <= 1200:
+                label = t
+            elif at >= m.start():
+                break
+        if not label:
+            continue
+        unit = (html_to_text(src[m.end():m.end() + 200]).split(" ") or [""])[0]
+        parts.append(("%s %s %s" % (label, vm.group(1).strip(),
+                     unit if re.fullmatch(r"[A-Za-z]{1,8}", unit) else "")).strip())
+    for tag in re.findall(r"<[^>]+>", src):
+        nm = re.search(r"(?:name|id)\s*=\s*[\"']([^\"']+)[\"']", tag, re.I)
+        vm = re.search(r"\bvalue\s*=\s*[\"']([^\"']*)[\"']", tag, re.I)
+        if nm and vm:
+            parts.append(nm.group(1) + " " + vm.group(1))
+        for a in re.finditer(r"(data-[\w-]+|title|alt|aria-label|placeholder)\s*=\s*[\"']([^\"']*)[\"']", tag, re.I):
+            parts.append(a.group(1) + " " + a.group(2))
+    for sc in re.finditer(r"<script[^>]*>([\s\S]*?)</script>", src, re.I):
+        parts.append(re.sub(r'[<>{}"]', " ", decode_html_entities(sc.group(1))))
+    return re.sub(r"\s+", " ", " \n ".join(parts)).strip()
+
+
+def is_generic_title(cand):
+    s = decode_html_entities(cand).strip()
+    return bool(
+        re.match(r"(?:create|deploy|order|configure|checkout|buy|创建|新建|部署|订购|购买|配置|开通)\s*(?:a\s+|the\s+|your\s+|new\s+)?(?:vps|server|instance|cloud\s*server|服务器|实例|主机|云服务器)\b", s, re.I)
+        or re.match(r"(?:创建|新建)?\s*(?:VPS|服务器|实例|云服务器)$", s, re.I)
+        or re.match(r"create\s+(?:a\s+)?(?:vps|server|instance)$", s, re.I))
+
+
+_OUT_MARKERS = ["out of stock", "sold out", "0 available", "0 个可用", "0个可用",
+                "售罄", "缺货", "已售完", "无货", "暂时无货"]
+_IN_MARKERS = ["add to cart", "order now", "in stock", "有货", "立即购买", "立即订购", "现在购买",
+               "configure your server", "choose billing cycle", "root password",
+               "登录部署", "立即部署", "deploy now", "create vps", "创建 vps"]
+_DEPLOY_BTN_RE = re.compile(r"登录部署|立即部署|部署服务器|deploy\s*now|create\s+(?:vps|server|instance)|创建\s*(?:vps|服务器|实例)", re.I)
+_TOTAL_PRICE_RE = re.compile(r"(?:总计|总价|合计|total)[^0-9$]{0,20}(?:\$\s*)?\d|\d+(?:\.\d+)?\s*(?:美元|usd)\s*(?:/|每)?\s*年", re.I)
+
+
+def _deploy_page_verdict(t):
+    if not _DEPLOY_BTN_RE.search(t) or not _TOTAL_PRICE_RE.search(t):
+        return ""
+    return "out" if any(m in t for m in _OUT_MARKERS) else "in"
+
+
+def _marker_verdict(text):
+    t = text.lower()
+    deploy = _deploy_page_verdict(t)
+    if deploy:
+        return deploy
+    avail = re.search(r"\b([1-9]\d*)\s*available\b", t) or re.search(r"([1-9]\d*)\s*个可用", t)
+    has_out = any(m in t for m in _OUT_MARKERS)
+    has_in = bool(avail) or any(m in t for m in _IN_MARKERS)
+    if has_out and not has_in:
+        return "out"
+    if has_in and not has_out:
+        return "in"
+    return "unknown"
+
+
+def parse_stock(html_text, plan_name=""):
+    raw = str(html_text or "")
+    avail_m = re.search(r'"availability"\s*:\s*"[^"]*?(OutOfStock|SoldOut|InStock|PreOrder)"', raw, re.I) \
+        or re.search(r"availability[^<]{0,40}?(OutOfStock|SoldOut|InStock)", raw, re.I)
+    if avail_m:
+        return "in" if re.search(r"instock|preorder", avail_m.group(1), re.I) else "out"
+    text = html_to_text(raw)
+    text = re.sub(r"有货\s*(比例|时段|率)", " ", text)
+    text = re.sub(r"有货\s*\d+(\.\d+)?\s*%", " ", text)
+    text = re.sub(r"(上次|最近|补货)(补货|历史|记录|时段)", " ", text)
+    if not text:
+        return "unknown"
+    deploy = _deploy_page_verdict(text.lower())
+    if deploy:
+        return deploy
+    words = [w for w in re.split(r"[\s·]+", str(plan_name or "")) if w]
+    cand_set = []
+    for n in range(len(words), 1, -1):
+        cand_set.append(" ".join(words[len(words) - n:]))
+    if len(words) > 2:
+        cand_set.append(" ".join(words[1:]))
+    for w in words:
+        if re.search(r"[A-Za-z]", w) and re.search(r"\d", w) and len(w) >= 3:
+            cand_set.append(w)
+    tokens = sorted({w for w in cand_set if len(w) >= 3}, key=len, reverse=True)
+    lower = text.lower()
+    for tok in tokens:
+        i = lower.find(tok.lower())
+        if i < 0:
+            continue
+        win_start = max(0, i - 120)
+        win = text[win_start:i + 700]
+        wl, at = win.lower(), i - win_start
+
+        def dists(markers):
+            after, before = [], []
+            for mk in markers:
+                j = wl.find(mk)
+                while j >= 0:
+                    (after if j >= at else before).append(abs(j - at))
+                    j = wl.find(mk, j + 1)
+            return after, before
+
+        in_after, in_before = dists(_IN_MARKERS)
+        out_after, out_before = dists(_OUT_MARKERS)
+        for mm in re.finditer(r"\b[1-9]\d*\s*available\b|[1-9]\d*\s*个可用", wl):
+            (in_after if mm.start() >= at else in_before).append(abs(mm.start() - at))
+        use_after = bool(in_after or out_after)
+        in_dist = min(in_after if use_after else in_before, default=float("inf"))
+        out_dist = min(out_after if use_after else out_before, default=float("inf"))
+        if in_dist == float("inf") and out_dist == float("inf"):
+            verdict = "unknown"
+        else:
+            verdict = "in" if in_dist < out_dist else "out"
+        if verdict != "unknown":
+            return verdict
+        if lower.find(tok.lower(), i + 1) < 0 and len(text) < 6000:
+            break
+        return "unknown"
+    return _marker_verdict(text)
+
+
+def stock_hit(html_text, plan_name=""):
+    raw = str(html_text or "")
+    avail_m = re.search(r'"availability"\s*:\s*"[^"]*?(OutOfStock|SoldOut|InStock|PreOrder)"', raw, re.I)
+    if avail_m:
+        return "命中" + avail_m.group(1)
+    text = html_to_text(raw).lower()
+    words = [w for w in re.split(r"[\s·]+", str(plan_name or "")) if w]
+    cand = " ".join(words[1:]).lower() if len(words) > 1 else ""
+    name_seen = bool(cand and cand in text)
+    for mk in _OUT_MARKERS + _IN_MARKERS:
+        if mk in text:
+            return ("名称+标记" if name_seen else "标记") + mk
+    return "名称在·无标记" if name_seen else "名称未出现·无标记"
+
+
+_MONTHS = {m: i for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"])}
+
+
+def alt_freshness(html_text, now_sec):
+    text = html_to_text(html_text)
+    m = re.search(r"last checked\s+([A-Za-z]{3})[a-z]*\s+(\d{1,2}),?\s+(\d{4})", text, re.I)
+    if m and m.group(1).lower() in _MONTHS:
+        mo, d, y = _MONTHS[m.group(1).lower()], int(m.group(2)), int(m.group(3))
+    else:
+        m = re.search(r"last checked\s+(\d{1,2})\s+([A-Za-z]{3})[a-z]*(?:,?\s+(\d{4}))?", text, re.I)
+        if not m or m.group(2).lower() not in _MONTHS:
+            return None
+        d, mo = int(m.group(1)), _MONTHS[m.group(2).lower()]
+        y = int(m.group(3)) if m.group(3) else datetime.fromtimestamp(now_sec, timezone.utc).year
+    t = datetime(y, mo + 1, d, tzinfo=timezone.utc).timestamp()
+    age = max(0, int((now_sec - t) // 86400))
+    return {"ageDays": age, "label": "%d-%d" % (mo + 1, d)}
+
+
+_COUPON_STOP = {"CODE", "COUPON", "PROMO", "DISCOUNT", "CHECKOUT", "APPLY", "ENTER", "USING",
+                "WITH", "YOUR", "THIS", "THAT", "FROM", "PAGE", "HTML", "HTTP", "HTTPS",
+                "TRUE", "FALSE", "NULL", "NONE", "USD", "YEAR", "ANNUAL"}
+
+
+def parse_coupon(html_text):
+    text = html_to_text(html_text)
+    if not text:
+        return {"code": "", "note": ""}
+    patterns = [
+        r"(?:coupon|promo(?:tion)?\s*code|discount\s*code|优惠码|折扣码|优惠代码)\s*(?:code)?\s*[:：]?\s*[\"'「]?\s*([A-Za-z0-9][A-Za-z0-9_-]{3,31})",
+        r"(?:use|using|enter|apply)\s+(?:the\s+)?code\s+[\"'「]?\s*([A-Za-z0-9][A-Za-z0-9_-]{3,31})",
+        r"code\s*[:：]\s*[\"'「]?\s*([A-Z0-9][A-Z0-9_-]{3,31})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, text, re.I)
+        if not m:
+            continue
+        code = re.sub(r"[-_]+$", "", m.group(1))
+        if code.upper() in _COUPON_STOP or not re.search(r"[A-Za-z]", code):
+            continue
+        at = text.find(m.group(0))
+        note = text[max(0, at - 40):at + len(m.group(0)) + 60].strip()[:160]
+        return {"code": code, "note": note}
+    return {"code": "", "note": ""}
+
+
+_LOCATIONS = [
+    ("洛杉矶", re.compile(r"los angeles|洛杉矶", re.I)), ("圣何塞", re.compile(r"san jose|圣何塞", re.I)),
+    ("凤凰城", re.compile(r"phoenix|凤凰城", re.I)), ("芝加哥", re.compile(r"chicago|芝加哥", re.I)),
+    ("西雅图", re.compile(r"seattle|西雅图", re.I)), ("达拉斯", re.compile(r"dallas|达拉斯", re.I)),
+    ("纽约", re.compile(r"new york|纽约", re.I)), ("新加坡", re.compile(r"singapore|新加坡", re.I)),
+    ("东京", re.compile(r"tokyo|东京", re.I)), ("香港", re.compile(r"hong kong|香港", re.I)),
+]
+
+_CONFIG_LABEL = (r"(?:cores?|cpu|vcpu|vcore|ram|memory|storage|disk|ssd|nvme|bandwidth|transfer|"
+                 r"traffic|port|ipv4|ipv6|location|datacenter|data\s*center|region|os|"
+                 r"operating\s*system|billing(?:\s*cycle)?|hostname|password|内存|硬盘|存储|带宽|"
+                 r"流量|端口|机房|数据中心|位置|操作系统|计费周期)")
+_CONFIG_LABEL_LINE = re.compile(
+    r"^(?:%s\s*[:：]?\s*(?:\d+(?:\.\d+)?\s*(?:GB|TB|MB|G|T)?)?|"
+    r"\d+(?:\.\d+)?\s*(?:GB|TB|MB|G|T)?\s*%s)$" % (_CONFIG_LABEL, _CONFIG_LABEL), re.I)
+
+
+def is_config_label_line(line):
+    return bool(_CONFIG_LABEL_LINE.match(str(line or "").strip()))
+
+
+_MERCHANT_NAMES = [
+    (re.compile(r"cloudcone", re.I), "CloudCone"), (re.compile(r"dedirock", re.I), "DediRock"),
+    (re.compile(r"greencloud", re.I), "GreenCloud"), (re.compile(r"racknerd", re.I), "RackNerd"),
+    (re.compile(r"tnahosting", re.I), "TNAHosting"), (re.compile(r"softshellweb", re.I), "SoftShellWeb"),
+]
+
+
+def fallback_plan_name(page_url, note):
+    merchant, slug_name = "", ""
+    try:
+        u = urllib.parse.urlparse(page_url or "")
+        host = re.sub(r"^(?:www|app|my|billing|client|panel)\.", "", u.hostname or "", flags=re.I)
+        for rx, n in _MERCHANT_NAMES:
+            if rx.search(host):
+                merchant = n
+                break
+        if not merchant:
+            label = re.sub(r"[-_]+", " ", host.split(".")[0]).strip()
+            if re.search(r"[a-z]", label, re.I):
+                merchant = re.sub(r"\b\w", lambda m: m.group(0).upper(), label)
+        generic = re.compile(r"^(?:vps|kvm|create|store|cart|billing|index|product|plan|order|checkout|client|app|server|instance|deploy)$", re.I)
+        segs = []
+        for s in (u.path or "").split("/"):
+            if not s:
+                continue
+            try:
+                s = urllib.parse.unquote(s)
+            except Exception:
+                pass
+            if re.search(r"[a-z]", s, re.I) and not re.fullmatch(r"\d+", s) and not generic.match(s):
+                segs.append(s)
+        seg = segs[-1] if segs else ""
+        if seg and re.search(r"[-_]", seg):
+            slug_name = " ".join(
+                w.upper() if re.fullmatch(r"(?:vps|kvm|ssd|nvme)", w, re.I)
+                else w[:1].upper() + w[1:]
+                for w in re.split(r"[-_]+", re.sub(r"\.(php|html?)$", "", seg, flags=re.I)) if w)
+    except Exception:
+        pass
+    bits = [b for b in str(note or "").split(" · ") if b]
+    loc = next((b for b in bits if any(zh == b for zh, _ in _LOCATIONS)), "")
+    # 组装名 = 商家 + 机房，配置不进名字。
+    if merchant and loc:
+        return ("%s %s" % (merchant, loc))[:120]
+    if merchant and slug_name:
+        return ("%s %s" % (merchant, slug_name))[:120]
+    if merchant:
+        return merchant + " VPS"
+    if loc:
+        return loc + " VPS"
+    return slug_name
+
+
+_IP_WORD_NUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+
+
+def parse_ip_info(text):
+    """IP 信息进配置（同步 CF .29/.32）：IPv4 个数 + IPv6 有无/子网，
+    页面写了才填、没写不猜；认 IPV4 ADDRESS 分行写法。"""
+    t = str(text or "")
+    bits = []
+    v6_only = bool(re.search(r"ipv6[\s-]*only|纯\s*ipv6|仅\s*ipv6", t, re.I))
+    no_v4 = v6_only or bool(re.search(
+        r"(?:no|without|not\s+include[ds]?)\s+(?:dedicated\s+)?ipv4|ipv4\s*(?:not\s+(?:available|included|supported)|unavailable)|(?:无|没有|不支持|不含)\s*ipv4", t, re.I))
+    no_v6 = bool(re.search(
+        r"(?:no|without|not\s+include[ds]?)\s+ipv6|ipv6\s*(?:not\s+(?:available|included|supported)|unavailable)|(?:无|没有|不支持|不含)\s*ipv6", t, re.I))
+    v4m = (re.search(r"(?<![A-Za-z0-9/])(\d+)\s*(?:x|×)?\s*(?:个)?\s*(?:dedicated\s+)?ipv4\b", t, re.I)
+           or re.search(r"\b(one|two|three|four|five)\s+(?:dedicated\s+)?ipv4\b", t, re.I)
+           or re.search(r"ipv4\s*(?:address|addresses|地址)\s*[:：]?\s*(\d+)\s*(?:ips?|个)?\b", t, re.I)
+           or re.search(r"ipv4\s*(?:地址|addresses?|ips?)?\s*[:：x×]\s*(\d+)\s*(?:个)?", t, re.I)
+           or re.search(r"ipv4\s*(?:地址)?\s*(\d+)\s*个", t, re.I)
+           or re.search(r"ipv4\s*[:= ]\s*(\d+)\b(?!\s*(?:gb|mb|tb))", t, re.I))
+    v4 = None
+    if v4m:
+        v4 = _IP_WORD_NUM.get(v4m.group(1).lower()) or int(v4m.group(1))
+    if no_v4:
+        bits.append("无IPv4")
+    elif v4:
+        bits.append("%d个IPv4" % v4)
+    elif re.search(r"\bnat\s*(?:ipv4|ip)\b|ipv4\s*nat|共享\s*ipv4", t, re.I):
+        bits.append("NAT IPv4")
+    elif re.search(r"(?:dedicated|static|public)\s+ipv4|ipv4\s*(?:address\s+)?(?:included|available)|ipv4\s*[:：]\s*(?:yes|有|支持)|(?:含|包含|提供|有)\s*(?:\d+\s*个\s*)?ipv4|ipv4\s*地址|ipv4\s*(?:\+|&|/)\s*ipv6", t, re.I):
+        bits.append("含IPv4")
+    subnet = (re.search(r"ipv6[^0-9]{0,16}/\s*(48|56|64|80|96|112|120|128)\b", t, re.I)
+              or re.search(r"/\s*(48|56|64|80|96|112|120|128)\s*(?:ipv6|子网|subnet)", t, re.I))
+    v6count = None if subnet else (
+        re.search(r"(?<![A-Za-z0-9/])(\d+)\s*(?:x|×)?\s*(?:个)?\s*ipv6\s*(?:地址|addresses?)?\b", t, re.I)
+        or re.search(r"ipv6\s*(?:地址|addresses?)?\s*[:：x×]\s*(\d+)\s*(?:个)?", t, re.I))
+    if no_v6 and not subnet and not v6count:
+        bits.append("无IPv6")
+    elif subnet:
+        bits.append("IPv6 /%s子网" % subnet.group(1))
+    elif v6count:
+        bits.append("%s个IPv6" % v6count.group(1))
+    elif v6_only or re.search(
+            r"ipv6\s*(?:supported|support|included|available|ready|enabled|地址)|ipv6\s*[:：]\s*(?:yes|有|支持|available)|(?:支持|有|含|包含|提供)\s*ipv6|ipv4\s*(?:\+|&|and|和|与|/)\s*ipv6|ipv6\s*(?:\+|&|and|和|与|/)\s*ipv4|双栈", t, re.I):
+        bits.append("有IPv6")
+    return bits
+
+
+def config_missing_from_note(note):
+    """配置必填项（同步 CF .30）：CPU/内存/磁盘/带宽/月流量。"""
+    t = str(note or "")
+    miss = []
+    if not re.search(r"\d+\s*(?:核|(?:vCPU|vCore|CPU|cores?)\b)", t, re.I) and not re.search(r"\d+C\d+G", t, re.I):
+        miss.append("CPU")
+    if (not re.search(r"核\s*\d+(?:\.\d+)?\s*G", t, re.I) and not re.search(r"\d+C\d+G", t, re.I)
+            and not re.search(r"\d+(?:\.\d+)?\s*G(?:B)?\s*(?:内存|RAM|Memory)", t, re.I)
+            and not re.search(r"(?:内存|RAM|Memory)\s*[:：]?\s*\d", t, re.I)):
+        miss.append("内存")
+    if (not re.search(r"\d+\s*G(?:B)?[^·]{0,10}(?:SSD|NVMe|固态硬盘|硬盘|磁盘|Disk|Storage)", t, re.I)
+            and not re.search(r"(?:SSD|NVMe|固态硬盘|硬盘|磁盘|Disk|Storage)[^·]{0,10}\d", t, re.I)):
+        miss.append("磁盘")
+    if not re.search(r"Gbps|Mbps|Gb/s|Mb/s|带宽|端口", t, re.I):
+        miss.append("带宽")
+    if (not re.search(r"\d+(?:\.\d+)?\s*(?:TB|GB)\s*(?:/\s*月|月|流量|Bandwidth|Transfer)", t, re.I)
+            and not re.search(r"月流量|流量\s*[:：]?\s*\d", t, re.I)):
+        miss.append("月流量")
+    return miss
+
+
+def parse_plan_info(html_text, page_url=""):
+    raw = str(html_text or "")
+    text = html_to_text(raw)
+    scan = page_scan_text(raw)
+    missing = []
+    name = ""
+    title_m = re.search(r"<title[^>]*>([\s\S]*?)</title>", raw, re.I)
+    h1_m = re.search(r"<h1[^>]*>([\s\S]*?)</h1>", raw, re.I)
+    for cand_raw in (h1_m.group(1) if h1_m else "", title_m.group(1) if title_m else ""):
+        cand = re.split(r"\s+[|–—-]\s+|\s*\|\s*", html_to_text(cand_raw))[0].strip()[:120]
+        if cand and not is_config_label_line(cand) and not is_generic_title(cand) \
+                and not is_generic_title(html_to_text(cand_raw)):
+            name = cand
+            break
+    annual = re.search(r"\$\s*(\d+(?:\.\d{1,2})?)\s*(?:USD)?\s*(?:/|per\s+)?\s*(?:year|yr|annually|annual|年)", text, re.I) \
+        or re.search(r"(?:year|annually|annual|年付)[^$]{0,30}\$\s*(\d+(?:\.\d{1,2})?)", text, re.I) \
+        or re.search(r"(?:每年|年付|每年起价|起价)[^0-9]{0,12}(\d+(?:\.\d{1,2})?)\s*(?:美元|USD)", text) \
+        or re.search(r"(\d+(?:\.\d{1,2})?)\s*美元\s*(?:/|每)?\s*年", text)
+    any_price = re.search(r"\$\s*(\d+(?:\.\d{1,2})?)", text) \
+        or re.search(r"(\d+(?:\.\d{1,2})?)\s*美元", text)
+    price = _clean_price(annual.group(1)) if annual else (_clean_price(any_price.group(1)) if any_price else None)
+    if price is None:
+        missing.append("价格")
+    bits = []
+    for zh, rx in _LOCATIONS:
+        if rx.search(scan):
+            bits.append(zh)
+            break
+    cpu = re.search(r"(\d+)\s*个?\s*(?:CPU\s*cores?|cores?|vCPU|vCore|核)", scan, re.I) \
+        or re.search(r"\bcores?\s*[:：]?\s*(\d+)\b", scan, re.I) \
+        or re.search(r"\bcpu\s*[:：=]?\s*(\d+)\s*(?:cores?)?\b", scan, re.I)
+    ram_mb = re.search(r"(\d+)\s*MB\s*(?:RAM|内存|Memory)\b", scan, re.I) \
+        or re.search(r"\b(?:RAM|内存|Memory)\s*[:：=]?\s*(\d+)\s*MB\b", scan, re.I) \
+        or re.search(r"\b(?:ram|memory)(?:_mb)?\s*[:= ]\s*(\d{3,})\b", scan, re.I)
+    ram = re.search(r"(\d+(?:\.\d+)?)\s*(?:GB|G)\s*(?:Dedicated\s+)?(?:RAM|内存|Memory)\b", scan, re.I) \
+        or re.search(r"\b(?:RAM|内存|Memory)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*(?:GB|G)\b", scan, re.I)
+    ram_val = ram.group(1) if ram else None
+    if ram_val is None and ram_mb:
+        ram_val = ("%g" % (round(int(ram_mb.group(1)) / 102.4) / 10))
+    if ram_val is None:
+        rm = re.search(r"(\d+(?:\.\d+)?)\s*(?:GB|G)\b(?!\s*(?:of\s+)?(?:Pure\s+|RAID-?10\s+|SSD|NVMe|Disk|Storage|固态硬盘|硬盘|存储|Bandwidth|Transfer|带宽|流量))", scan, re.I)
+        ram_val = rm.group(1) if rm else None
+    # 磁盘间隔词写法（同步 CF .28）：30 GB Pure SSD Disk / 27 GB of
+    # Pure SSD Disk / 55 GB of SSD-Cached Disk / 20 GB RAID-10 SSD；
+    # 标签在前优先防把内存数读成磁盘；滑杆/JS 数据键也认。
+    disk = re.search(r"(?:STORAGE|SSD|NVMe|Disk|固态硬盘|硬盘|存储)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(?:GBs?|G)\b", scan, re.I) \
+        or re.search(r"(\d+(?:\.\d+)?)\s*(?:GB|G)s?\s+(?:of\s+)?(?:Pure\s+|RAID-?10\s+|SSD-?Cached\s+|Cached\s+)*(?:SSD|NVMe)\s*(?:Disk|Storage)?\b", scan, re.I) \
+        or re.search(r"(\d+(?:\.\d+)?)\s*(?:GB|G)s?\s+(?:of\s+)?(?:Pure\s+|RAID-?10\s+)*(?:Disk|Storage|固态硬盘|硬盘|存储)", scan, re.I) \
+        or re.search(r"\b(?:disk|storage|ssd)(?:_gb|Gb|GB)?\s*[:= ]\s*(\d+(?:\.\d+)?)\b", scan, re.I)
+    bw = re.search(r"(\d+(?:\.\d+)?)\s*(TB)\s*(?:Bandwidth|Transfer|流量|/\s*(?:月|mo|month)|monthly|per month)?", scan, re.I) \
+        or re.search(r"(\d+(?:\.\d+)?)\s*(GB)\s*(?:Bandwidth|Transfer|流量|/\s*(?:月|mo|month)|monthly|per month)", scan, re.I) \
+        or re.search(r"(?:Bandwidth|Transfer|月流量|流量)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*(TB|GB)\b", scan, re.I)
+    if cpu and ram_val:
+        bits.append("%s核%sG" % (cpu.group(1), ram_val))
+    elif cpu:
+        bits.append("%s核" % cpu.group(1))
+    elif ram_val:
+        bits.append("%sG内存" % ram_val)
+    if disk:
+        bits.append("%sG SSD" % disk.group(1))
+    if bw:
+        bits.append("%s%s/月" % (bw.group(1), bw.group(2).upper()))
+    # 带宽认 Gb/s 写法（同步 CF .32）；IP 排端口前（.35，手机框头可见）。
+    port = re.search(r"(\d+(?:\.\d+)?)\s*(Gbps|Mbps|Gb/s|Mb/s|Gbit/s|Mbit/s)\b", scan, re.I)
+    bits.extend(parse_ip_info(scan))
+    if port:
+        unit = "Gbps" if port.group(2).lower().startswith("g") else "Mbps"
+        bits.append("%s%s端口" % (port.group(1), unit))
+    note = " · ".join(bits)[:200]
+    if not note:
+        missing.append("机房/配置说明")
+    name_note = ""
+    if not name or is_config_label_line(name) or is_generic_title(name):
+        fb = fallback_plan_name(page_url, note)
+        if fb:
+            name, name_note = fb, "套餐名是按商家+机房组装的，可改"
+        else:
+            name = ""
+    if not name:
+        missing.append("套餐名")
+    status = parse_stock(raw, name)
+    if status == "unknown":
+        missing.append("当前库存")
+    coupon = parse_coupon(raw)
+    missing_config = [x for x, ok in (("CPU", cpu), ("内存", ram_val), ("磁盘", disk),
+                                       ("带宽", port), ("月流量", bw)) if not ok]
+    return {"name": name, "name_note": name_note, "note": note, "price": price,
+            "status": status, "missing_config": missing_config,
+            "coupon": coupon["code"], "coupon_note": coupon["note"],
+            "order_url": page_url or "", "missing": missing}
+
+
+_CONFIG_FEATURES = [
+    re.compile(r"内存|\bRAM\b|Memory", re.I), re.compile(r"vCore|vCPU|\bCPU\b|\bcores?\b|核(?!心)", re.I),
+    re.compile(r"固态硬盘|硬盘|\bSSD\b|\bNVMe\b|Disk|Storage|存储", re.I),
+    re.compile(r"带宽|Bandwidth|Transfer|流量", re.I), re.compile(r"Gbps|Mbps|Gb/s|Mb/s|端口|Port\b", re.I),
+    re.compile(r"IPv4|IPv6|IP\s*地址", re.I), re.compile(r"\bTB\b.*(?:月|monthly)|月带宽", re.I),
+    re.compile(r"数据中心|Datacenter|机房|操作系统|Operating System", re.I),
+]
+_NAME_FEATURES = [
+    (re.compile(r"(?:^|\s)(?:VPS|KVM)(?:\s|$)", re.I), 4),
+    (re.compile(r"促销|promo|黑五|Black Friday|套餐|plan", re.I), 3),
+    (re.compile(r"[A-Za-z]{3,}[A-Za-z0-9]*[-_][A-Za-z0-9]+"), 3),
+    (re.compile(r"\d+(?:\.\d+)?\s*(?:GB|G)\b", re.I), 1),
+    (re.compile(r"洛杉矶|圣何塞|凤凰城|芝加哥|Los Angeles|San Jose|Phoenix|Chicago", re.I), 1),
+]
+
+
+def classify_paste_line(raw_line):
+    """粘贴文字逐行语义分类：套餐名/配置/价格/库存/优惠码/其他，
+    按特征打分；纯配置量词行永不作套餐名。"""
+    line = str(raw_line or "").strip()
+    scores = {"name": 0, "config": 0, "price": 0, "stock": 0, "coupon": 0}
+    if not line:
+        return {"line": line, "kind": "other", "scores": scores}
+    if is_config_label_line(line):
+        scores["config"] += 6
+        return {"line": line, "kind": "config", "scores": scores}
+    if re.search(r"(?:优惠码|coupon|promo\s*code|折扣码)", line, re.I):
+        scores["coupon"] += 5
+    if re.search(r"(?:\d+\s*个可用|售罄|有货|缺货|无货|out of stock|in stock|sold out|available)", line, re.I):
+        scores["stock"] += 5
+    if _DEPLOY_BTN_RE.search(line):
+        scores["stock"] += 5
+    if re.search(r"(?:每年|年付|起价|per year|/year|/yr|annually)", line, re.I):
+        scores["price"] += 3
+    if re.search(r"(?:\$\s*\d|\d+(?:\.\d+)?\s*(?:美元|USD|元/年))", line, re.I):
+        scores["price"] += 4
+    for rx in _CONFIG_FEATURES:
+        if rx.search(line):
+            scores["config"] += 2
+    for rx, w in _NAME_FEATURES:
+        if rx.search(line):
+            scores["name"] += w
+    if re.search(r"[,，]$", line):
+        scores["config"] += 2
+    if len(line) > 90:
+        scores["name"] -= 3
+    if scores["coupon"] >= 5:
+        kind = "coupon"
+    elif scores["price"] >= 4 and scores["name"] < 4:
+        kind = "price"
+    elif scores["stock"] >= 5 and scores["name"] < 4:
+        kind = "stock"
+    elif scores["name"] >= 4 and scores["name"] > scores["config"]:
+        kind = "name"
+    elif scores["config"] >= 2 and scores["config"] >= scores["name"]:
+        kind = "config"
+    elif scores["name"] >= 2:
+        kind = "name"
+    elif scores["price"] >= 3:
+        kind = "price"
+    elif scores["stock"] >= 5:
+        kind = "stock"
+    else:
+        kind = "other"
+    return {"line": line, "kind": kind, "scores": scores}
+
+
+def parse_pasted_text(raw_text, page_url=""):
+    raw = str(raw_text or "")[:65536]
+    info = parse_plan_info(raw, page_url)
+    classified = [classify_paste_line(l) for l in raw.splitlines() if l.strip()]
+
+    def by_kind(k):
+        return [c for c in classified if c["kind"] == k]
+
+    name_cands = sorted(by_kind("name"), key=lambda c: -c["scores"]["name"])
+    if name_cands:
+        nm = re.sub(r"[\t ]*\d+\s*个可用.*$", "", name_cands[0]["line"])
+        nm = re.sub(r"[\t ]*(?:每年\s*)?起价.*$", "", nm)
+        info["name"] = nm.strip()[:120]
+    price_text = "\n".join(c["line"] for c in by_kind("price"))
+    if price_text:
+        p = parse_plan_info(price_text)["price"]
+        if p is not None:
+            info["price"] = p
+    stock_text = "\n".join(c["line"] for c in by_kind("stock") + by_kind("name"))
+    st = parse_stock(stock_text or raw, info["name"])
+    if st == "unknown":
+        st = parse_stock(raw, info["name"])
+    if st != "unknown":
+        info["status"] = st
+    coupon_text = "\n".join(c["line"] for c in by_kind("coupon"))
+    if coupon_text:
+        c = parse_coupon(coupon_text)
+        if c["code"]:
+            info["coupon"], info["coupon_note"] = c["code"], c["note"]
+    cfg_text = "\n".join(c["line"] for c in classified
+                         if c["kind"] in ("name", "config", "other", "price"))
+    if cfg_text:
+        n = parse_plan_info(cfg_text)["note"]
+        if n:
+            info["note"] = n
+    if not info["name"] or is_config_label_line(info["name"]) or is_generic_title(info["name"]):
+        fb = fallback_plan_name(page_url, info["note"])
+        if fb:
+            info["name"] = fb
+            info["name_note"] = "套餐名是按商家+机房组装的，可改"
+        else:
+            info["name"] = ""
+    info["missing_config"] = config_missing_from_note(info["note"])
+    info["missing"] = []
+    if not info["name"]:
+        info["missing"].append("套餐名")
+    if not info["note"]:
+        info["missing"].append("机房/配置说明")
+    if info["price"] is None:
+        info["missing"].append("价格")
+    if info["status"] == "unknown":
+        info["missing"].append("当前库存")
+    return info
+
+
+def plan_info_from_url(raw_url):
+    """页面被拦时按地址 slug 兜底填名/机房，价格库存留空不猜。"""
+    try:
+        parts = [p for p in urllib.parse.urlparse(raw_url).path.split("/") if p]
+        slug = urllib.parse.unquote(parts[-1]) if parts else ""
+    except Exception:
+        return {"name": "", "note": ""}
+    if not re.search(r"[a-z]", slug, re.I) or re.fullmatch(r"(index|store|cart|billing|plan|product)", slug, re.I):
+        return {"name": "", "note": ""}
+    words = [w for w in re.split(r"[-_]+", re.sub(r"\.(php|html?)$", "", slug, flags=re.I)) if w]
+    name = " ".join(w.upper() if re.fullmatch(r"(?:vps|kvm|ssd|nvme|la|sjc|az)", w, re.I)
+                    else w[:1].upper() + w[1:] for w in words)[:120]
+    note = ""
+    for zh, rx in _LOCATIONS:
+        if rx.search(slug.replace("-", " ")):
+            note = zh
+            break
+    return {"name": name, "note": note}
+
+
+def restock_message(plan, now_sec):
+    lines = ["🔔 补货提醒：%s 有货了" % plan["name"]]
+    if plan.get("note"):
+        lines.append(plan["note"])
+    if plan.get("price") is not None:
+        lines.append("价格：$%s/年" % plan["price"])
+    if plan.get("coupon"):
+        lines.append("优惠码：%s%s" % (plan["coupon"],
+                                      "（%s）" % plan["coupon_note"] if plan.get("coupon_note") else ""))
+    link = plan.get("order_url") or plan.get("stock_url")
+    if link:
+        lines.append("下单：%s" % link)
+    lines.append("检查时间：%s（北京时间）" % beijing_stamp(now_sec))
+    return "\n".join(lines)
+
+
+def _serverchan_daily(cfg, now_sec):
+    today = _beijing_now(now_sec).strftime("%Y-%m-%d")
+    daily = cfg.get("serverchan_daily") if isinstance(cfg.get("serverchan_daily"), dict) else {}
+    used = int(daily.get("count") or 0) if daily.get("date") == today else 0
+    return today, max(0, used)
+
+
+def notify_restock(cfg, text, now_sec=None, senders=None):
+    """补货通知顺序（同 CF）：方糖优先，免费 5 条/天（与域名提醒共用
+    serverchan_daily 计数）用完改 Telegram；方糖失败回退 Telegram；
+    webhook 常发（旧版通道保留）。senders 可注入便于测试：
+    {serverchan: fn(text)->bool, telegram: fn, webhook: fn}。"""
+    now_sec = now_sec or int(time.time())
+    alerts = cfg.get("alerts") or {}
+    tg = alerts.get("telegram") or {}
+    has_tg = bool(tg.get("bot_token") and tg.get("chat_id"))
+    has_sc = bool(alerts.get("serverchan_sendkey"))
+    today, used = _serverchan_daily(cfg, now_sec)
+    senders = senders or {}
+    sc_send = senders.get("serverchan") or (lambda t: _send_serverchan(cfg, t))
+    tg_send = senders.get("telegram") or (lambda t: _send_telegram(cfg, t))
+
+    def hook_send(t):
+        hook = alerts.get("webhook_url")
+        if not hook:
+            return False
+        try:
+            body = json.dumps({"text": t}, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(hook, data=body, headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=10).read()
+            return True
+        except Exception as e:
+            print("Webhook 推送失败:", e, file=sys.stderr)
+            return False
+
+    ok, failed = [], []
+    use_sc = has_sc and (not has_tg or used < SERVERCHAN_DAILY_LIMIT)
+    use_tg = has_tg and (not has_sc or used >= SERVERCHAN_DAILY_LIMIT)
+    if use_sc:
+        if _safe_send(sc_send, text):
+            ok.append("Server酱")
+            cfg["serverchan_daily"] = {"date": today, "count": used + 1}
+        else:
+            failed.append("Server酱")
+            if has_tg and not use_tg:
+                use_tg = True
+    if use_tg:
+        if _safe_send(tg_send, text):
+            ok.append("Telegram")
+        else:
+            failed.append("Telegram")
+    if alerts.get("webhook_url"):
+        if _safe_send(senders.get("webhook") or hook_send, text):
+            ok.append("Webhook")
+        else:
+            failed.append("Webhook")
+    return {"ok": ok, "failed": failed}
+
+
+def apply_restock_verdict(cfg, rcfg, plan, verdict, page_text, now_sec,
+                          notify_fn=None, persist_fn=None, extra_text=""):
+    plan["last_checked_at"] = now_sec
+    plan["last_result"] = verdict
+    if verdict == "unknown":
+        if not plan.get("last_error"):
+            plan["last_error"] = "页面无库存标记"
+        return False
+    plan["last_error"] = ""
+    if verdict == "out":
+        plan["status"] = "out"
+        plan["acked"] = False
+        return False
+    if plan["status"] == "in":
+        return False  # 持续有货不重复通知，unseen 保持
+    plan["unseen"] = True
+    plan["acked"] = False
+    if persist_fn:
+        try:
+            persist_fn()
+        except Exception:
+            pass
+    coupon = parse_coupon(page_text or "")
+    if not coupon["code"] and extra_text:
+        coupon = parse_coupon(extra_text)
+    plan["coupon"] = coupon["code"]
+    plan["coupon_note"] = coupon["note"]
+    plan["coupon_at"] = now_sec
+    res = notify_fn(restock_message(plan, now_sec), plan) if notify_fn else None
+    delivered = (res is None) or bool(res.get("ok")) or not res.get("failed")
+    if delivered:
+        plan["status"] = "in"
+    return delivered
+
+
+def queue_probe_task(rcfg, plan, now_sec):
+    urls = []
+    for u in (plan["stock_url"], plan["order_url"], plan["fallback_url"], plan["alt_url"]):
+        if u and u not in urls and validate_public_url(u)["ok"]:
+            urls.append(u)
+    urls = urls[:4]
+    if not urls:
+        return None
+    rcfg["probe_tasks"] = [t for t in rcfg["probe_tasks"] if t["plan_id"] != plan["id"]]
+    task = {"plan_id": plan["id"], "name": plan["name"], "urls": urls,
+            "nonce": "%s-%d-%s" % (plan["id"], now_sec, secrets.token_hex(3)),
+            "queued_at": now_sec, "assigned_to": "", "assigned_at": 0, "tried": []}
+    rcfg["probe_tasks"].append(task)
+    return task
+
+
+def queue_fetch_task(rcfg, url, now_sec):
+    rcfg["fetch_tasks"] = [t for t in rcfg["fetch_tasks"]
+                           if now_sec - t["queued_at"] <= FETCH_TASK_TTL_SEC and t["url"] != url]
+    task = {"url": url, "nonce": "fetch-%d-%s" % (now_sec, secrets.token_hex(4)),
+            "queued_at": now_sec, "assigned_to": "", "assigned_at": 0,
+            "tried": [], "rotations": 0, "result": None}
+    rcfg["fetch_tasks"].append(task)
+    rcfg["fetch_tasks"] = rcfg["fetch_tasks"][-4:]
+    return task
+
+
+def fetch_task_stage(task, now_sec):
+    if not task:
+        return {"stage": "gone", "stage_text": "探针代抓任务已过期，重新点自动获取"}
+    if task.get("result"):
+        return {"stage": "done", "stage_text": "探针已回传"}
+    waited = max(0, now_sec - (task["queued_at"] or now_sec))
+    tried_note = "（已有%d台探针读不到）" % len(task["tried"]) if task["tried"] else ""
+    if not task["assigned_to"]:
+        return {"stage": "queued", "waited_sec": waited,
+                "stage_text": "已下发，等待探针领取…%s" % tried_note}
+    if now_sec - (task["assigned_at"] or now_sec) > FETCH_ROTATE_SEC:
+        return {"stage": "rotating", "waited_sec": waited,
+                "stage_text": "探针领取后超时未回传，已自动换探针重试…%s" % tried_note}
+    return {"stage": "claimed", "waited_sec": waited,
+            "stage_text": "探针已领取，抓取回传中…%s" % tried_note}
+
+
+def take_probe_tasks(rcfg, server_id, now_sec):
+    """上报的 Agent 可领取的任务：未分配/分给自己/分配过期。计划任务
+    静默 600 秒轮换，自动获取任务 140 秒轮换；同机重领不刷新时间。"""
+    out = []
+    for t in rcfg["probe_tasks"]:
+        if now_sec - t["queued_at"] > 3600:
+            continue
+        if server_id in t["tried"]:
+            continue
+        if t["assigned_to"] and t["assigned_to"] != server_id and now_sec - t["assigned_at"] < 600:
+            continue
+        if t["assigned_to"] != server_id:
+            t["assigned_to"] = server_id
+            t["assigned_at"] = now_sec
+        out.append({"plan_id": t["plan_id"], "name": t["name"], "urls": t["urls"], "nonce": t["nonce"]})
+    rcfg["probe_tasks"] = [t for t in rcfg["probe_tasks"] if now_sec - t["queued_at"] <= 3600]
+    for t in rcfg["fetch_tasks"]:
+        if t["result"] or now_sec - t["queued_at"] > FETCH_TASK_TTL_SEC:
+            continue
+        if server_id in t["tried"]:
+            continue
+        if t["assigned_to"] and t["assigned_to"] != server_id \
+                and now_sec - t["assigned_at"] < FETCH_ROTATE_SEC:
+            continue
+        if t["assigned_to"] != server_id:
+            if t["assigned_to"]:
+                t["rotations"] = t.get("rotations", 0) + 1
+            t["assigned_to"] = server_id
+            t["assigned_at"] = now_sec
+        out.append({"plan_id": "fetch", "kind": "fetch", "name": "", "urls": [t["url"]], "nonce": t["nonce"]})
+    rcfg["fetch_tasks"] = [t for t in rcfg["fetch_tasks"] if now_sec - t["queued_at"] <= FETCH_TASK_TTL_SEC]
+    return out[:8]
+
+
+def apply_probe_results(cfg, rcfg, results, now_sec, server_id="", probe_count=3,
+                        notify_fn=None, persist_fn=None):
+    notified, applied = [], 0
+    for r in (results[:RESTOCK_MAX_PLANS] if isinstance(results, list) else []):
+        if not isinstance(r, dict):
+            continue
+        fetch_task = next((t for t in rcfg["fetch_tasks"] if t["nonce"] == str(r.get("nonce") or "")), None)
+        if fetch_task:
+            pg = next((x for x in (r.get("pages") or [])
+                       if isinstance(x, dict) and str(x.get("url") or "") == fetch_task["url"]), None)
+            applied += 1
+            text = str(pg.get("text") or "")[:65536] if pg else ""
+            status = int(pg.get("status") or 0) if pg else 0
+            if pg and 200 <= status < 300 and text and not is_challenge_page(text):
+                fetch_task["result"] = {"ok": True, "info": parse_plan_info(text, fetch_task["url"])}
+            else:
+                fetch_task["tried"] = sorted(set(fetch_task["tried"] + ([server_id] if server_id else [])))
+                fetch_task["assigned_to"] = ""
+                fetch_task["assigned_at"] = 0
+                if len(fetch_task["tried"]) >= min(3, max(1, probe_count)):
+                    fetch_task["result"] = {"ok": False, "error":
+                        "探针也读不到这个页面（%s%s），手动填写下面几项" % (
+                            "返回%d" % status if status else "抓取失败",
+                            "，人机验证" if is_challenge_page(text) else "")}
+            continue
+        task = next((t for t in rcfg["probe_tasks"] if t["nonce"] == str(r.get("nonce") or "")), None)
+        if not task:
+            continue
+        plan = next((p for p in rcfg["plans"] if p["id"] == task["plan_id"]), None)
+        if not plan or not plan["enabled"] or not rcfg["enabled"]:
+            rcfg["probe_tasks"] = [t for t in rcfg["probe_tasks"] if t is not task]
+            continue
+        pages = []
+        for pg in (r.get("pages") or [])[:4]:
+            if isinstance(pg, dict) and str(pg.get("url") or "") in task["urls"]:
+                pages.append({"url": str(pg["url"]), "status": int(pg.get("status") or 0),
+                              "text": str(pg.get("text") or "")[:65536]})
+        applied += 1
+
+        def label_of(url):
+            return "库存页" if url == plan["stock_url"] else \
+                "下单页" if url == plan["order_url"] else \
+                "备用页" if url == plan["fallback_url"] else "聚合站"
+
+        verdict, verdict_text, extra_text = "unknown", "", ""
+        diag_parts = []
+        for pg in pages:
+            label = label_of(pg["url"])
+            if not (200 <= pg["status"] < 300 and pg["text"] and not is_challenge_page(pg["text"])):
+                diag_parts.append("%s%s%s" % (label, pg["status"] or "失败",
+                                              "人机验证" if is_challenge_page(pg["text"]) else ""))
+                continue
+            v = parse_stock(pg["text"], plan["name"])
+            note = stock_hit(pg["text"], plan["name"])
+            if label == "聚合站":
+                fresh = alt_freshness(pg["text"], now_sec)
+                if fresh and fresh["ageDays"] > ALT_MAX_AGE_DAYS:
+                    v, note = "unknown", "数据%s已过期%d天" % (fresh["label"], fresh["ageDays"])
+                elif fresh:
+                    note += "·数据" + fresh["label"]
+            diag_parts.append("%s%d%s" % (label, pg["status"], note))
+            if v != "unknown" and verdict == "unknown":
+                verdict, verdict_text = v, pg["text"]
+            elif not extra_text:
+                extra_text = pg["text"]
+        plan["last_diag"] = "探针 " + "·".join(diag_parts)
+        if verdict == "unknown":
+            blocked = any(pg["status"] in (401, 403, 429, 503) or is_challenge_page(pg["text"])
+                          for pg in pages)
+
+            def stage_of(pg):
+                why = "被拦截%d" % pg["status"] if pg["status"] in (401, 403, 429, 503) else \
+                    "人机验证" if is_challenge_page(pg["text"]) else \
+                    "无标记" if 200 <= pg["status"] < 300 else "返回%s" % (pg["status"] or "失败")
+                return label_of(pg["url"]) + why
+
+            stages = "·".join(stage_of(pg) for pg in pages)
+            task["tried"] = sorted(set(task["tried"] + ([server_id] if server_id else [])))
+            plan["last_result"] = "unknown"
+            plan["last_checked_at"] = now_sec
+            if len(task["tried"]) < min(3, max(1, probe_count)):
+                task["assigned_to"] = ""
+                task["assigned_at"] = 0
+                plan["last_error"] = (stages or ("页面被拦截" if blocked else "页面无库存标记")) \
+                    + "，探针%d读不到，换探针代查中" % len(task["tried"])
+            else:
+                rcfg["probe_tasks"] = [t for t in rcfg["probe_tasks"] if t is not task]
+                plan["last_error"] = (stages + "，" if stages else "") + \
+                    ("直抓和探针都读不到，等下一轮" if blocked else "直抓和探针都无标记，等下一轮")
+            continue
+        rcfg["probe_tasks"] = [t for t in rcfg["probe_tasks"] if t is not task]
+        plan["last_error"] = ""
+        if apply_restock_verdict(cfg, rcfg, plan, verdict, verdict_text, now_sec,
+                                 notify_fn=notify_fn, persist_fn=persist_fn, extra_text=extra_text):
+            notified.append(plan["id"])
+    return {"applied": applied, "notified": notified}
+
+
+def run_restock_tick(cfg, rcfg, now_sec, fetch_fn=None, notify_fn=None,
+                     persist_fn=None, probe_available=False, force=False):
+    if not rcfg["enabled"]:
+        return {"ran": False, "checked": 0, "notified": []}
+    if not force and rcfg["last_check_at"] and now_sec - rcfg["last_check_at"] < rcfg["interval_min"] * 60:
+        return {"ran": False, "checked": 0, "notified": []}
+    rcfg["last_check_at"] = now_sec
+    notified, checked = [], 0
+    for plan in rcfg["plans"][:RESTOCK_MAX_PLANS]:
+        if not plan["enabled"]:
+            continue
+        checked += 1
+        page = fetch_stock_page(plan["stock_url"], fetch_fn)
+        verdict = parse_stock(page["text"], plan["name"]) if page["ok"] else "unknown"
+        order_text = ""
+        blocked = bool(page.get("blocked"))
+
+        def stage_why(pg, v):
+            if pg["ok"]:
+                return "无标记" if v == "unknown" else v
+            if pg.get("blocked"):
+                return "被拦截%d" % pg["status"] if pg.get("status") and pg["status"] != 200 else "人机验证"
+            return re.sub(r"^页面", "", pg.get("error") or "抓取失败")
+
+        stages = ["库存页" + stage_why(page, verdict)]
+        diag = ["库存页%s%s" % (page.get("status") or "失败",
+                                stock_hit(page["text"], plan["name"]) if page["ok"] else "")]
+        verdict_src = "库存页" if verdict != "unknown" else ""
+        for label, url in (("下单页", plan["order_url"]), ("备用页", plan["fallback_url"]),
+                           ("聚合站", plan["alt_url"])):
+            if verdict != "unknown" or not url or url == plan["stock_url"]:
+                continue
+            alt = fetch_stock_page(url, fetch_fn)
+            av = parse_stock(alt["text"], plan["name"]) if alt["ok"] else "unknown"
+            note = stock_hit(alt["text"], plan["name"]) if alt["ok"] else ""
+            if label == "聚合站" and alt["ok"]:
+                fresh = alt_freshness(alt["text"], now_sec)
+                if fresh and fresh["ageDays"] > ALT_MAX_AGE_DAYS:
+                    av = "unknown"
+                    note = "数据%s已过期%d天" % (fresh["label"], fresh["ageDays"])
+                    stages.append("聚合站数据过期（%s）" % fresh["label"])
+                else:
+                    if fresh:
+                        note += "·数据" + fresh["label"]
+                    stages.append("聚合站" + stage_why(alt, av))
+            else:
+                stages.append(label + stage_why(alt, av))
+            diag.append("%s%s%s" % (label, alt.get("status") or "失败", note))
+            if alt["ok"] and not order_text:
+                order_text = alt["text"]
+            if av != "unknown":
+                page, verdict, verdict_src = alt, av, label
+            elif alt.get("blocked"):
+                blocked = True
+        plan["last_diag"] = "直抓 " + "·".join(diag) + \
+            ("（聚合站判定，官网被墙时参考）" if verdict_src == "聚合站" else "")
+        if verdict == "unknown":
+            plan["last_checked_at"] = now_sec
+            plan["last_result"] = "unknown"
+            queued = queue_probe_task(rcfg, plan, now_sec) if probe_available else None
+            plan["last_error"] = "·".join(stages) + ("，探针代查中" if queued
+                                                     else "" if probe_available else "，无在线探针")
+            continue
+        if verdict == "in" and plan["status"] != "in" and not order_text \
+                and plan["order_url"] and plan["order_url"] != plan["stock_url"] \
+                and not parse_coupon(page["text"])["code"]:
+            order_page = fetch_stock_page(plan["order_url"], fetch_fn)
+            if order_page["ok"]:
+                order_text = order_page["text"]
+        rcfg["probe_tasks"] = [t for t in rcfg["probe_tasks"] if t["plan_id"] != plan["id"]]
+        plan["last_error"] = ""
+        if apply_restock_verdict(cfg, rcfg, plan, verdict, page["text"], now_sec,
+                                 notify_fn=notify_fn, persist_fn=persist_fn, extra_text=order_text):
+            notified.append(plan["id"])
+    return {"ran": True, "checked": checked, "notified": notified}
+
+
+def _probe_online_count(now_sec):
+    return sum(1 for st in STATE.values() if now_sec - int(st.get("last_ts") or 0) < 180)
+
+
+def check_restock(cfg, now_sec=None, force=False, fetch_fn=None, senders=None):
+    """一轮补货检查（alert_loop 每分钟调用，内部按间隔判到期）。
+    总开关关/监控暂停标记时不查、不推进 last_check_at。"""
+    now_sec = now_sec or int(time.time())
+    rcfg = restock_cfg(cfg)
+    if not rcfg["enabled"] or monitor_paused(cfg):
+        return {"ran": False, "checked": 0, "notified": []}
+    if not _RESTOCK_LOCK.acquire(blocking=False):
+        return {"ran": False, "checked": 0, "notified": [], "busy": True}
+    try:
+        before = json.dumps(rcfg, sort_keys=True, ensure_ascii=False)
+
+        def persist():
+            cfg["restock"] = rcfg
+            save_config(cfg)
+
+        def notify_fn(text, plan):
+            res = notify_restock(cfg, text, now_sec, senders=senders)
+            if res["ok"]:
+                db_add_event("", "restock", text.split("\n")[0])
+            return res
+
+        res = run_restock_tick(cfg, rcfg, now_sec, fetch_fn=fetch_fn, notify_fn=notify_fn,
+                               persist_fn=persist, probe_available=_probe_online_count(now_sec) > 0,
+                               force=force)
+        cfg["restock"] = rcfg
+        if json.dumps(rcfg, sort_keys=True, ensure_ascii=False) != before:
+            try:
+                save_config(cfg)
+            except Exception:
+                pass
+        return res
+    finally:
+        _RESTOCK_LOCK.release()
+
+
+# ---------- 备份导出 / 导入（全部设置，同步 CF 版密钥策略） ----------
+# 备份带通知密钥、Agent token、密码哈希（别发给别人）；不带 session、
+# 不带明文密码。导入时现有登录可用就绝不覆盖用户名/密码哈希；
+# 只有面板没有可用登录时才采用备份里的登录（哈希格式认不出仍需
+# 菜单改密码）。旧版无网页设置页，备份卡在首页最下面。
+BROWSER_PREF_KEYS = ["home_view_mode", "events_visible", "cmp_excluded_servers"]
+_BACKUP_TABLES = {
+    "monthly": ["server_id", "period", "rx_bytes", "tx_bytes"],
+    "bindings": ["agent_id", "server_id"],
+    "pairing": ["agent_id", "hostname", "ip", "first_ts", "last_ts"],
+    "events": ["ts", "server_id", "kind", "text"],
+    "sent_alerts": ["key", "ts"],
+    "history": ["server_id", "ts", "cpu_pct", "mem_pct", "disk_pct", "rx_speed", "tx_speed",
+                "ping1", "ping2", "ping3", "loss1", "loss2", "loss3"],
+    "reports": ["server_id", "ts", "rx_total", "tx_total"],
+    "online_time": ["server_id", "period", "sec"],
+}
+_BACKUP_SETTING_KEYS = ["site_title", "bg_color", "group_labels", "home_groups", "alerts",
+                        "domain_reminders", "restock", "serverchan_daily", "browser_prefs",
+                        "monitor_paused", "github_repo", "github_branch", "github_token",
+                        "webhook_secret", "port"]
+
+
+def normalize_browser_prefs(raw):
+    v = raw
+    if isinstance(v, str):
+        try:
+            v = json.loads(v or "{}")
+        except Exception:
+            v = {}
+    if not isinstance(v, dict):
+        return {}
+    return {k: v[k] for k in BROWSER_PREF_KEYS
+            if isinstance(v.get(k), str) and len(v[k]) <= 4096}
+
+
+def export_backup(cfg, now_sec=None):
+    now_sec = now_sec or int(time.time())
+    pwd = str(cfg.get("dashboard_password") or "")
+    settings = {
+        "dashboard_user": cfg.get("dashboard_user") or "admin",
+        # 只带哈希；旧明文密码不进备份（导入后登录保持现有，不受影响）
+        "dashboard_password": pwd if pwd.startswith("scrypt$") else "",
+        "site_title": cfg.get("site_title") or "",
+        "bg_color": cfg.get("bg_color") or "",
+        "group_labels": group_labels_of(cfg),
+        "home_groups": home_groups_of(cfg),
+        "alerts": copy.deepcopy(cfg.get("alerts") or {}),
+        "domain_reminders": domain_cfg(cfg),
+        "restock": restock_cfg(cfg),
+        "serverchan_daily": copy.deepcopy(cfg.get("serverchan_daily") or {}),
+        "browser_prefs": normalize_browser_prefs(cfg.get("browser_prefs")),
+        "monitor_paused": "1" if monitor_paused(cfg) else "0",
+        "github_repo": cfg.get("github_repo") or "",
+        "github_branch": cfg.get("github_branch") or "",
+        "github_token": cfg.get("github_token") or "",
+        "webhook_secret": cfg.get("webhook_secret") or "",
+        "port": cfg.get("port", 25800),
+    }
+    # 其余顶层设置原样带走（迁移标记等），保证恢复后一模一样；
+    # servers 单独走，session/明文类键不带。
+    handled = set(_BACKUP_SETTING_KEYS) | {"servers", "dashboard_user", "dashboard_password"}
+    extra = {}
+    for k, v in cfg.items():
+        if k in handled or "session" in str(k).lower():
+            continue
+        try:
+            json.dumps(v)
+            extra[k] = copy.deepcopy(v)
+        except Exception:
+            continue
+    settings["cfg_extra"] = extra
+    out = {"format": "vps-panel", "version": 2, "panel_version": PANEL_VERSION,
+           "exported_at": _beijing_now(now_sec).strftime("%Y-%m-%dT%H:%M:%S+08:00"),
+           "settings": settings,
+           "servers": copy.deepcopy(cfg.get("servers") or [])}
+    conn = db()
+    try:
+        for table, cols in _BACKUP_TABLES.items():
+            rows = conn.execute("SELECT %s FROM %s" % (", ".join(cols), table)).fetchall()
+            out[table] = [dict(zip(cols, r)) for r in rows]
+    finally:
+        conn.close()
+    return out
+
+
+def _backup_id_ok(v):
+    return bool(re.fullmatch(r"[A-Za-z0-9\-_]+", str(v or "")))
+
+
+def import_backup(cfg, data, now_sec=None):
+    """校验全部通过才写：config 一次保存 + DB 一个事务。
+    返回 dict 或 {error, status}。接受本版备份、CF 版备份、
+    {config: 旧 config.json}、裸 config.json。"""
+    now_sec = now_sec or int(time.time())
+    if not isinstance(data, dict):
+        return {"error": "导入内容不是 JSON 对象", "status": 400}
+    is_backup = data.get("format") in ("vps-panel", "vps-panel-cf")
+    raw_cfg = None if is_backup else (data.get("config") if isinstance(data.get("config"), dict) else data)
+    settings_in = (data.get("settings") or {}) if is_backup else raw_cfg
+    if not isinstance(settings_in, dict):
+        return {"error": "导入字段 settings 格式不对", "status": 400}
+    servers_in = data.get("servers") if is_backup else raw_cfg.get("servers")
+    for k in _BACKUP_TABLES:
+        if data.get(k) is not None and not isinstance(data.get(k), list):
+            return {"error": "导入字段 %s 格式不对（应为数组）" % k, "status": 400}
+    if servers_in is not None and not isinstance(servers_in, list):
+        return {"error": "导入字段 servers 格式不对（应为数组）", "status": 400}
+
+    new_cfg = copy.deepcopy(cfg)
+    server_count = None
+    if isinstance(servers_in, list):
+        seen, normalized = set(), []
+        for raw in servers_in:
+            if not isinstance(raw, dict) or not _backup_id_ok(raw.get("id")):
+                continue
+            sid = str(raw["id"])
+            if sid in seen:
+                return {"error": "导入内容里服务器 ID「%s」重复，已取消导入（原数据未动）" % sid, "status": 400}
+            seen.add(sid)
+            srv = copy.deepcopy(raw)
+            srv["id"] = sid
+            if not srv.get("token"):
+                srv["token"] = secrets.token_hex(24)
+            migrate_legacy_quota(srv)
+            normalized.append(srv)
+        new_cfg["servers"] = normalized
+        server_count = len(normalized)
+
+    # 设置：逐项校验/规范化，坏格式整单取消
+    def bad_field(k):
+        return {"error": "导入字段 %s 格式不对，已取消导入（原数据未动）" % k, "status": 400}
+
+    for k in ("site_title", "bg_color", "github_repo", "github_branch",
+              "github_token", "webhook_secret"):
+        if settings_in.get(k) is not None:
+            if not isinstance(settings_in[k], str):
+                return bad_field(k)
+            if settings_in[k] == "" and k in ("site_title", "bg_color"):
+                continue  # 空标题/背景不覆盖（同 CF）
+            new_cfg[k] = settings_in[k][:4096]
+    if settings_in.get("port") is not None:
+        try:
+            port = int(settings_in["port"])
+        except (TypeError, ValueError):
+            return bad_field("port")
+        if not 1 <= port <= 65535:
+            return bad_field("port")
+        new_cfg["port"] = port
+    if settings_in.get("group_labels") is not None:
+        if not isinstance(settings_in["group_labels"], dict):
+            return bad_field("group_labels")
+        new_cfg["group_labels"] = group_labels_of({"group_labels": settings_in["group_labels"]})
+    if settings_in.get("home_groups") is not None:
+        if not isinstance(settings_in["home_groups"], dict):
+            return bad_field("home_groups")
+        new_cfg["home_groups"] = normalize_home_groups(settings_in["home_groups"])
+    if settings_in.get("alerts") is not None:
+        if not isinstance(settings_in["alerts"], dict):
+            return bad_field("alerts")
+        new_cfg["alerts"] = copy.deepcopy(settings_in["alerts"])
+    if settings_in.get("domain_reminders") is not None:
+        if not isinstance(settings_in["domain_reminders"], dict):
+            return bad_field("domain_reminders")
+        new_cfg["domain_reminders"] = normalize_domain_reminders(settings_in["domain_reminders"])
+    if settings_in.get("restock") is not None:
+        if not isinstance(settings_in["restock"], dict):
+            return bad_field("restock")
+        new_cfg["restock"] = normalize_restock(settings_in["restock"])
+    if settings_in.get("serverchan_daily") is not None:
+        scd = settings_in["serverchan_daily"]
+        if isinstance(scd, str):
+            try:
+                scd = json.loads(scd or "{}")
+            except Exception:
+                scd = {}
+        if not isinstance(scd, dict):
+            return bad_field("serverchan_daily")
+        new_cfg["serverchan_daily"] = scd
+    if settings_in.get("browser_prefs") is not None:
+        if not isinstance(settings_in["browser_prefs"], dict):
+            return bad_field("browser_prefs")
+        new_cfg["browser_prefs"] = normalize_browser_prefs(settings_in["browser_prefs"])
+    if settings_in.get("monitor_paused") is not None:
+        v = settings_in["monitor_paused"]
+        if v is True or v == 1 or v == "1":
+            new_cfg["monitor_paused"] = "1"
+        else:
+            new_cfg.pop("monitor_paused", None)
+    if isinstance(settings_in.get("cfg_extra"), dict):
+        for k, v in settings_in["cfg_extra"].items():
+            if k in ("servers", "dashboard_user", "dashboard_password") or "session" in str(k).lower():
+                continue
+            new_cfg[k] = copy.deepcopy(v)
+    if not is_backup:
+        # 裸 config.json：其余顶层键原样恢复（登录除外，见下）
+        for k, v in raw_cfg.items():
+            if k in ("servers", "dashboard_user", "dashboard_password") or k in _BACKUP_SETTING_KEYS:
+                continue
+            if "session" in str(k).lower():
+                continue
+            new_cfg[k] = copy.deepcopy(v)
+
+    # 登录：现有可用登录绝不被备份覆盖；没有可用登录才采用备份的
+    current_pwd = str(cfg.get("dashboard_password") or "")
+    has_usable_login = bool(current_pwd)
+    login_preserved = False
+    if has_usable_login:
+        login_preserved = True
+        new_cfg["dashboard_user"] = cfg.get("dashboard_user") or "admin"
+        new_cfg["dashboard_password"] = current_pwd
+    else:
+        if settings_in.get("dashboard_user"):
+            new_cfg["dashboard_user"] = str(settings_in["dashboard_user"])[:64]
+        pwd_in = str(settings_in.get("dashboard_password") or "")
+        if pwd_in.startswith("scrypt$"):
+            new_cfg["dashboard_password"] = pwd_in
+        elif pwd_in:
+            # 明文不落盘：转哈希存
+            new_cfg["dashboard_password"] = _hash_password(pwd_in)
+
+    # DB 表：校验行格式后整表替换（备份里有的表才动）
+    table_rows = {}
+    for table, cols in _BACKUP_TABLES.items():
+        rows_in = data.get(table)
+        if rows_in is None:
+            continue
+        rows = []
+        for r in rows_in:
+            if not isinstance(r, dict):
+                return {"error": "导入字段 %s 有一行格式不对，已取消导入（原数据未动）" % table, "status": 400}
+            if table in ("monthly", "history", "reports", "online_time") and not _backup_id_ok(r.get("server_id")):
+                return {"error": "导入字段 %s 有一行格式不对，已取消导入（原数据未动）" % table, "status": 400}
+            if table == "bindings" and not (re.fullmatch(r"[A-Za-z0-9\-_]{8,64}", str(r.get("agent_id") or ""))
+                                            and _backup_id_ok(r.get("server_id"))):
+                return {"error": "导入字段 bindings 有一行格式不对，已取消导入（原数据未动）" % table, "status": 400}
+            rows.append(tuple(r.get(c) for c in cols))
+        table_rows[table] = rows
+
+    conn = db()
+    try:
+        conn.execute("BEGIN")
+        for table, rows in table_rows.items():
+            cols = _BACKUP_TABLES[table]
+            conn.execute("DELETE FROM %s" % table)
+            conn.executemany("INSERT OR IGNORE INTO %s (%s) VALUES (%s)"
+                             % (table, ", ".join(cols), ", ".join("?" * len(cols))), rows)
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        conn.close()
+        return {"error": "导入写入失败，原数据未动：%s" % str(e)[:120], "status": 500}
+    conn.close()
+    cfg.clear()
+    cfg.update(new_cfg)
+    try:
+        save_config(cfg)
+    except Exception as e:
+        return {"error": "导入后保存配置失败：%s" % str(e)[:120], "status": 500}
+    return {"ok": True,
+            "servers": server_count if server_count is not None else len(cfg.get("servers") or []),
+            "login_preserved": login_preserved,
+            "browser_prefs": normalize_browser_prefs(cfg.get("browser_prefs"))}
+
+
 def alert_loop(cfg):
     interval = float(cfg.get("alerts", {}).get("check_seconds", 60))
     while True:
         try:
             check_alerts(cfg)
             check_domain_reminders(cfg)
+            check_restock(cfg)
         except Exception as e:
             print("告警检查出错:", e, file=sys.stderr)
         time.sleep(interval)
@@ -1909,7 +3540,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .summary b { color: #2b3440; }
   .summary .viewseg { margin-left: auto; display: inline-flex; background: #e9edf2; border: 0; border-radius: 9px; padding: 2px; gap: 2px; flex: none; }
   .viewseg button { border: 0; background: transparent; color: #66788c; font-size: 12.5px; padding: 4px 12px; border-radius: 7px; cursor: pointer; font-family: inherit; white-space: nowrap; }
-  .viewseg button.on { background: #fff; color: #1f2937; font-weight: 600; box-shadow: 0 1px 3px rgba(30,50,80,.15); }
+  .viewseg button.on { background: #2563eb; color: #fff; font-weight: 600; box-shadow: 0 1px 3px rgba(30,50,80,.15); }
+  .summary .countcap { white-space: nowrap; }
+  .summary .countcap.hasoff { border-color: #f0b3ad; background: #fdf0ef; }
+  .cdot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin: 0 3px 1px 1px; }
+  .cdot.on { background: #30d158; } .cdot.off { background: #ff453a; }
+  .con { font-style: normal; color: #1d9e5f; font-weight: 600; }
+  .coff { font-style: normal; color: #d92d20; font-weight: 700; }
   .grouphead { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 8px; margin: 8px 2px -4px; padding-bottom: 7px; border-bottom: 1px solid #dde4ea; color: #3a7cc0; font-size: 14px; font-weight: 700; }
   .grouphead:first-child { margin-top: 0; }
   .grouphead small { color: #8a97a5; font-size: 12px; font-weight: 400; }
@@ -2072,7 +3709,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .summary b { color: #fff; }
     .summary .viewseg { background: #2c2c2e; }
     .viewseg button { color: #aeaeb2; }
-    .viewseg button.on { background: #48484a; color: #fff; box-shadow: none; }
+    .viewseg button.on { background: #0a84ff; color: #fff; box-shadow: none; }
+    .summary .countcap.hasoff { border-color: #7a3a34; background: #3d1f1c; }
+    .con { color: #4ade80; } .coff { color: #ff8a80; }
     .grouphead { border-bottom-color: #38383a; color: #5ac8fa; }
     .grouphead small { color: #8e8e93; }
     .pairbar { background: #33270f; border-color: #5a4517; color: #e5a83d; }
@@ -2199,6 +3838,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .cgrow { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px dashed #edf1f4; }
   .cgrow input { flex: 1; min-width: 0; }
   .cgrow button { margin: 0; padding: 8px 12px; font-size: 13.5px; white-space: nowrap; }
+  .backupmsg { font-size: 13px; color: #1d9e5f; margin-top: 8px; min-height: 16px; line-height: 1.5; }
+  .backupmsg.err { color: #d33a2c; }
+  .domcard textarea.backuptext { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #d5dde5; border-radius: 8px; font-size: 13px; background: #fff; color: #2b3440; margin-top: 8px; resize: vertical; }
+  @media (prefers-color-scheme: dark) { .domcard textarea.backuptext { background: #2c2c2e; border-color: #444; color: #f2f2f7; } }
   .domcard button.addgroup { display: block; width: 100%; margin: 12px 0 0; padding: 13px; background: transparent; color: #2563eb; border: 1.5px dashed #b9cfe8; border-radius: 12px; font-size: 15px; font-weight: 600; }
   .groupmsg { font-size: 13px; color: #1d9e5f; margin-top: 8px; min-height: 16px; }
   .groupmsg.err { color: #d33a2c; }
@@ -2264,12 +3907,92 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .sheetrow .sn { color: #fff; }
     .sheetdone:disabled { background: #48484a; color: #8e8e93; }
   }
+  /* 补货提醒：首页按钮 + 底部弹出层（复用 .sheet/.sheetwrap/.evswitch） */
+  .restockbtn { float: right; margin-right: 6px; font-size: 13px; color: #3a7cc0; background: #fff; border: 1px solid #c9d8e6; border-radius: 999px; padding: 4px 14px; cursor: pointer; white-space: nowrap; }
+  .restockbtn.unseen { background: #30d158; border-color: #30d158; color: #fff; font-weight: 700; }
+  @media (max-width: 520px) {
+    /* 手机：补货提醒在排序/齿轮上方独立一行靠右，域名行/标题行不动 */
+    #viewHome > h1 { position: relative; overflow: visible; margin-top: 44px; }
+    h1 .restockbtn { position: absolute; right: 0; top: -48px; float: none; margin: 0; padding: 4px 12px; }
+  }
+  @media (max-width: 400px) { h1 .restockbtn { font-size: 12.5px; padding: 4px 10px; } }
+  .rrow.plan { cursor: pointer; }
+  @media (max-width: 520px) { html, body { overscroll-behavior-y: none; } }
+  #ptr { position: fixed; left: 50%; top: 6px; transform: translate(-50%,-56px); z-index: 200; display: flex; align-items: center; gap: 7px; background: rgba(255,255,255,.94); border: 1px solid #d7e0ea; color: #3a7cc0; font-size: 13px; border-radius: 999px; padding: 6px 14px; box-shadow: 0 4px 16px rgba(20,40,70,.14); pointer-events: none; transition: transform .18s ease; }
+  #ptr .spin { width: 14px; height: 14px; border-radius: 50%; border: 2px solid #c9d8e6; border-top-color: #0a84ff; display: none; }
+  #ptr.busy .spin { display: block; animation: ptrspin .7s linear infinite; }
+  @keyframes ptrspin { to { transform: rotate(360deg); } }
+  @media (prefers-color-scheme: dark) { #ptr { background: rgba(44,44,46,.94); border-color: #48484a; color: #5ac8fa; } #ptr .spin { border-color: #48484a; border-top-color: #5ac8fa; } }
+  .rnew { display: inline-block; white-space: nowrap; margin-top: 5px; border: 0; border-radius: 999px; background: #30d158; color: #fff; font-size: 12px; font-weight: 700; padding: 3px 10px; cursor: pointer; }
+  .rrow.plan .grow { flex: 1 1 0; min-width: 0; }
+  .rerr { display: block; font-size: 11px; color: #d98a1f; margin-top: 2px; white-space: normal; word-break: break-word; line-height: 1.45; }
+  @media (min-width: 521px) { .sheet.rsheet { max-width: 720px; } }
+  .rstcol { display: block; text-align: right; flex: none; width: 230px; }
+  .rsheet { max-height: 88vh; max-width: 100vw; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
+  @media (max-width: 520px) { .rsheet .rform input, .rsheet .rform select, .rsheet .rform textarea, .sheet .sheetsearch input { font-size: 16px; } }
+  .rsub { font-size: 12.5px; color: #8a97a5; margin: -4px 0 12px; line-height: 1.5; }
+  .rcard { background: #fff; border-radius: 14px; padding: 4px 14px; margin-bottom: 12px; }
+  .rrow { display: flex; align-items: center; gap: 10px; padding: 11px 0; border-bottom: 1px solid #e5e5ea; }
+  .rrow:last-child { border-bottom: 0; }
+  .rrow .grow { flex: 1; min-width: 0; }
+  .rname { font-size: 14.5px; font-weight: 600; color: #1f2937; }
+  .rmeta { font-size: 12px; color: #8a97a5; margin-top: 2px; line-height: 1.45; word-break: break-all; }
+  .rstatus { font-size: 12px; font-weight: 700; white-space: nowrap; }
+  .rstatus.out { color: #8a97a5; } .rstatus.in { color: #1d9e5f; } .rstatus.unknown { color: #d98a1f; }
+  .rdel { border: 0; background: none; color: #ff453a; font-size: 12.5px; padding: 4px 2px; cursor: pointer; white-space: nowrap; }
+  .redit { border: 0; background: none; color: #0a84ff; font-size: 12.5px; padding: 4px 2px; cursor: pointer; white-space: nowrap; }
+  .ropen { color: #0a84ff; font-size: 12.5px; padding: 4px 2px; cursor: pointer; white-space: nowrap; text-decoration: none; }
+  .racts { display: flex; align-items: center; gap: 10px; flex: none; }
+  .ract1, .ract2, .ract3 { display: contents; }
+  @media (max-width: 520px) {
+    .rrow.plan { align-items: flex-start; }
+    .rrow.plan .grow { flex: 1 1 0; min-width: 0; }
+    .rrow.plan .rname { white-space: normal; word-break: break-word; }
+    .rrow.plan .rmeta { word-break: break-word; }
+    .racts { flex-direction: column; align-items: flex-end; gap: 7px; }
+    .rstcol { width: 165px; }
+    .ract1, .ract2 { display: block; }
+    .ract3 { display: flex; align-items: center; gap: 10px; }
+    
+  }
+  .rstep { display: flex; align-items: center; gap: 10px; }
+  .rstep button { width: 34px; height: 34px; border-radius: 50%; border: 1px solid #d8dee6; background: #f2f5f8; color: #2563eb; font-size: 18px; cursor: pointer; line-height: 1; }
+  .rstep b { min-width: 74px; text-align: center; font-size: 14.5px; color: #1f2937; }
+  .rcheck { border: 0; border-radius: 999px; background: #007aff; color: #fff; font-size: 14.5px; font-weight: 600; padding: 9px 20px; cursor: pointer; font-family: inherit; flex: none; }
+  .rcheck:disabled { background: #b9c6d4; cursor: default; }
+  .radd { width: 100%; border: 0; border-radius: 14px; background: #007aff; color: #fff; font-size: 15.5px; font-weight: 600; padding: 13px; cursor: pointer; }
+  .rtimes { font-size: 12px; color: #8a97a5; text-align: center; margin: 10px 0 2px; }
+  .rcoupon { display: inline-block; margin-top: 6px; background: rgba(48,209,88,.14); border: 1px dashed rgba(36,138,61,.6); color: #248a3d; border-radius: 999px; padding: 5px 12px; font-size: 13px; cursor: pointer; font-family: inherit; text-align: left; }
+  .rform label { display: block; font-size: 13px; font-weight: 600; color: #3a4656; margin: 13px 0 6px; }
+  .rform label .auto { font-size: 11px; color: #007aff; background: #eaf2fb; border-radius: 99px; padding: 2px 7px; margin-left: 6px; font-weight: 600; }
+  .rform input, .rform select, .rform textarea { width: 100%; box-sizing: border-box; border: 1px solid #d8dee6; background: #fff; border-radius: 11px; padding: 11px 12px; font-size: 14.5px; color: #1f2937; outline: none; }
+  .rform .half { display: flex; gap: 10px; } .rform .half > div { flex: 1; min-width: 0; }
+  .rmsg { font-size: 14px; font-weight: 600; color: #9a5b00; background: #fff3d6; border: 1px solid #f0c36d; border-radius: 10px; padding: 10px 12px; margin-top: 10px; line-height: 1.5; }
+  .rmsg.ok { color: #137333; background: #e6f4ea; border-color: #7fc98f; }
+  .rmsg:empty { display: none; }
+  .rform input.rbad, .rform textarea.rbad { border-color: #ff3b30; box-shadow: 0 0 0 2px rgba(255,59,48,.25); }
+  .rbtnrow { display: flex; gap: 10px; margin-top: 14px; }
+  .rbtnrow button { flex: 1; border: 0; border-radius: 12px; padding: 12px; font-size: 15px; font-weight: 700; cursor: pointer; }
+  .rbtnrow .grey { background: #e9edf2; color: #3a4656; }
+  .rbtnrow .blue { background: #007aff; color: #fff; }
+  .rbtnrow button:disabled { opacity: .55; cursor: default; }
+  @media (prefers-color-scheme: dark) {
+    .restockbtn { color: #5ac8fa; background: #1c1c1e; border-color: #38383a; }
+    .restockbtn.unseen { background: #30d158; border-color: #30d158; color: #fff; }
+    .rcard { background: #2c2c2e; } .rrow { border-bottom-color: #38383a; }
+    .rname, .rstep b { color: #fff; }
+    .rstep button { background: #3a3a3c; border-color: #48484a; color: #5ac8fa; }
+    .rform label { color: #e5e5ea; }
+    .rform input, .rform select, .rform textarea { background: #2c2c2e; border-color: #48484a; color: #fff; }
+    .rbtnrow .grey { background: #3a3a3c; color: #e5e5ea; } .rcoupon { color: #4ade80; border-color: rgba(74,222,128,.55); }
+  }
 </style>
 </head>
 <body>
 <div id="viewHome" class="view on">
+<div id="ptr"><span class="spin"></span><span id="ptrTxt">下拉刷新</span></div>
 <div class="domstatus" id="domainStatus"></div>
-<h1><button class="sortbtn" id="sortBtn" type="button">排序</button><button class="cmpbtn" id="cmpBtn" type="button">全部对比</button>__SITE_TITLE__<small id="clock"></small></h1>
+<h1><button class="sortbtn" id="sortBtn" type="button">排序</button><button class="restockbtn" id="restockBtn" type="button">🔔 补货提醒</button><button class="cmpbtn" id="cmpBtn" type="button">全部对比</button>__SITE_TITLE__<small id="clock"></small></h1>
 <div class="pairbar" id="pairbar"></div>
 <div class="sortbar" id="sortbar"><span>长按拖动卡片调整顺序，松手自动保存，单点任意卡片退出</span><button class="sortexit" id="sortExit" type="button">退出排序</button></div>
 <div class="summary" id="summary"></div>
@@ -2297,6 +4020,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <button type="button" class="addgroup" onclick="openGroupSheet(-1)">＋ 新增分组</button>
 <div class="groupmsg" id="group_msg"></div>
 <small>首页点「按种类」时按分组名显示（甲骨文 / AWS 分组名只在有对应服务器时出现，其他服务器自动归普通组），清空保存恢复默认名。自定义分组里的服务器不再进上面三组，删组后自动回原分组；每组内部可长按拖动排序。旧版没有网页设置页，分组在这里改，分组和组内顺序存面板服务端，电脑手机一致。</small></div>
+<div class="domcard" id="backup_card"><h2>备份导出 / 导入</h2>
+<button type="button" class="ghost" onclick="exportBackup()">导出备份 JSON</button>
+<div style="margin-top:10px"><small>导入（选取备份 JSON 文件，或粘贴备份 JSON / 旧面板 config.json 内容；导入会覆盖服务器与全部设置，现有登录账号不变）</small></div>
+<input id="import_file" type="file" accept=".json,application/json" style="display:none" onchange="importBackupFile(this)">
+<button type="button" class="ghost" onclick="document.getElementById('import_file').click()">选取文件导入</button>
+<textarea id="import_text" class="backuptext" rows="4" placeholder="或把 JSON 内容粘贴到这里"></textarea>
+<button type="button" onclick="importBackup()">粘贴导入</button>
+<div class="backupmsg" id="backup_msg"></div>
+<small>备份含全部设置（补货提醒、分组、域名提醒、通知、服务器字段、浏览器偏好）和历史数据；含服务器 Token 和推送密钥，别发给别人。旧版没有网页设置页，备份在这里。</small></div>
+<div class="version-footer" style="text-align:center;color:#8a97a5;font-size:12px;padding:18px 0 6px">Vps Panel __VERSION__</div>
 </div>
 <div id="viewDetail" class="view"></div>
 <div id="viewCompare" class="view"></div>
@@ -2328,6 +4061,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <div class="sheetlist" id="cmpSheetList"></div>
 <div class="sheethint" id="cmpSheetHint"></div>
 <button type="button" class="sheetdone" id="cmpSheetDone" onclick="applyCmpSheet()">完成</button>
+</div>
+</div>
+<div class="sheetwrap" id="restockWrap" aria-hidden="true">
+<div class="sheetmask" onclick="closeRestock()"></div>
+<div class="sheet rsheet" id="restockSheet" role="dialog" aria-label="补货提醒">
+<div class="sheethandle"></div>
+<div class="sheethead"><span class="sheettitle">补货提醒</span><span class="sheettools"><button type="button" onclick="closeRestock()">关闭</button></span></div>
+<div id="restockBody"><div class="rsub">加载中…</div></div>
 </div>
 </div>
 
@@ -2448,6 +4189,13 @@ function ipBadgeHtml(s) {
     : ip6 ? '<span class="ipbadge v6">IPv6</span>' : '<span class="ipbadge v4">IPv4</span>';
   return '<span>IP <b>' + esc(ip) + '</b> ' + badge + '</span>';
 }
+function countCapHtml(total, online) {
+  var off = total - online;
+  return '<span class="countcap' + (off > 0 ? " hasoff" : "") + '">共 <b>' + total + ' 台</b> · ' +
+    '<i class="cdot on"></i><em class="con">在线 ' + online + ' 台</em>' +
+    (off > 0 ? ' · <i class="cdot off"></i><em class="coff">离线 ' + off + ' 台</em>' : "") + '</span>';
+}
+var monitorPaused = false;
 function render(servers, labels, groups) {
   lastServers = servers;
   lastRenderArgs = [servers, labels, groups];
@@ -2459,7 +4207,7 @@ function render(servers, labels, groups) {
   let totalUsed = 0; servers.forEach(s => { totalUsed += s.monthly.used || 0; });
   let near = null; servers.forEach(s => { if (s.expire_days !== null && s.expire_days !== undefined && (near === null || s.expire_days < near.expire_days)) near = s; });
   document.getElementById("summary").innerHTML =
-    "<span>在线 <b>" + onlineN + " / " + servers.length + "</b></span>" +
+    (monitorPaused ? "<span>已暂停 <b>" + servers.length + " 台</b></span>" : countCapHtml(servers.length, onlineN)) +
     "<span>本月总流量 <b>" + fmtTraffic(totalUsed) + "</b></span>" +
     (near ? "<span>最近到期 <b>" + esc(near.display_name || near.name || near.id) + "</b>（" + (near.expire_days < 0 ? "已过期 " + (-near.expire_days) + " 天" : "剩 " + near.expire_days + " 天") + "）</span>" : "") +
     '<span class="viewseg" role="group" aria-label="首页显示方式"><button type="button" class="' + (homeViewMode === "manual" ? "on" : "") + '" onclick="setHomeViewMode(\'manual\')">手动顺序</button><button type="button" class="' + (homeViewMode === "kind" ? "on" : "") + '" onclick="setHomeViewMode(\'kind\')">按种类</button></span>';
@@ -2598,9 +4346,13 @@ function renderPairing(list) {
   bar.style.display = "block";
   bar.innerHTML = "⏳ 有 <b>" + list.length + "</b> 台 Agent 在等绑定：" + list.map(x => esc(x.hostname) + "（" + esc(x.ip) + "）").join("、") + " —— 去面板机运行 setup.sh，在「服务器管理 → 待绑定的 Agent」里批准";
 }
+function applyStateMeta(d) {
+  if (d && d.monitor) monitorPaused = !!d.monitor.paused;
+  if (typeof setRestockUnseen === "function") setRestockUnseen((d && d.restock_unseen) || 0);
+}
 function tick() {
   if (editMode || curView !== "home") return;
-  fetch("/api/state").then(r => r.json()).then(function (d) { render(d.servers || [], d.group_labels, d.home_groups); }).catch(function () {});
+  fetch("/api/state").then(r => r.json()).then(function (d) { applyStateMeta(d); render(d.servers || [], d.group_labels, d.home_groups); }).catch(function () {});
   fetch("/api/events").then(r => r.json()).then(renderEvents).catch(function () {});
   fetch("/api/pairing").then(r => r.json()).then(renderPairing).catch(function () {});
 }
@@ -3262,7 +5014,7 @@ document.addEventListener("touchstart", function (e) {
                 samples: [{ x: t.clientX, t: Date.now() }] };
   /* 首页露出前先刷新成最新数据；编辑排序中不动，避免打断拖动状态 */
   if (!editMode) {
-    fetch("/api/state").then(function (r) { return r.json(); }).then(function (d) { if (!editMode) render(d.servers || [], d.group_labels, d.home_groups); }).catch(function () {});
+    fetch("/api/state").then(function (r) { return r.json(); }).then(function (d) { applyStateMeta(d); if (!editMode) render(d.servers || [], d.group_labels, d.home_groups); }).catch(function () {});
     fetch("/api/events").then(function (r) { return r.json(); }).then(renderEvents).catch(function () {});
     fetch("/api/pairing").then(function (r) { return r.json(); }).then(renderPairing).catch(function () {});
   }
@@ -3635,6 +5387,521 @@ document.addEventListener("keydown", function (ev) {
   if (ev.key === "Escape" && document.getElementById("group_wrap").className.indexOf("show") >= 0) closeGroupSheet();
 });
 
+/* 补货提醒：首页按钮开底部弹出层；总开关/每档开关拨动自动保存；
+   新增先贴库存页地址自动获取，字段可手改。 */
+var restockCfg = null;
+var restockAdd = null;
+var restockChecking = false;
+var restockPollTimer = null;
+function setRestockUnseen(n) {
+  var b = document.getElementById("restockBtn");
+  if (b) b.classList.toggle("unseen", Number(n) > 0);
+}
+function syncRestockBtn() {
+  if (!restockCfg) return;
+  var n = restockCfg.unseen_count !== undefined ? restockCfg.unseen_count
+    : restockCfg.plans.filter(function (p) { return p.unseen; }).length;
+  setRestockUnseen(n);
+}
+function rBj(ts) {
+  if (!ts) return "还没查过";
+  var d = new Date((Number(ts) + 8 * 3600) * 1000);
+  var p = function (n) { return String(n).padStart(2, "0"); };
+  return p(d.getUTCMonth() + 1) + "-" + p(d.getUTCDate()) + " " + p(d.getUTCHours()) + ":" + p(d.getUTCMinutes());
+}
+function rSwitch(checked, onchange, label) {
+  return '<label class="evswitch" aria-label="' + esc(label) + '"><input type="checkbox"' +
+    (checked ? " checked" : "") + ' onchange="' + onchange + '"><span class="track"></span><span class="knob"></span></label>';
+}
+function rPost(body) {
+  return fetch("/api/restock", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body) }).then(function (r) { return r.json(); });
+}
+function openRestock() {
+  var wrap = document.getElementById("restockWrap");
+  wrap.classList.add("show"); wrap.setAttribute("aria-hidden", "false");
+  document.body.style.overflow = "hidden";
+  restockAdd = null;
+  fetch("/api/restock").then(function (r) { return r.json(); }).then(function (d) {
+    restockCfg = d.restock; syncRestockBtn(); renderRestock();
+    if ((restockCfg.probe_tasks || []).length) restockPollStart();
+  }).catch(function () {
+    document.getElementById("restockBody").innerHTML = '<div class="rsub">加载失败，关掉重开试试</div>';
+  });
+}
+function restockPollStart() {
+  if (restockPollTimer) return;
+  restockPollTimer = setInterval(function () {
+    var wrap = document.getElementById("restockWrap");
+    if (!wrap.classList.contains("show") || restockAdd || restockChecking) return;
+    if (!restockCfg || !(restockCfg.probe_tasks || []).length) { restockPollStop(); return; }
+    fetch("/api/restock", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (d) {
+      if (d && d.restock) { restockCfg = d.restock; syncRestockBtn(); renderRestock(); }
+      if (!restockCfg || !(restockCfg.probe_tasks || []).length) restockPollStop();
+    }).catch(function () {});
+  }, 10000);
+}
+function restockPollStop() {
+  if (restockPollTimer) { clearInterval(restockPollTimer); restockPollTimer = null; }
+}
+function checkRestockNow() {
+  if (restockChecking) return;
+  restockChecking = true; renderRestock();
+  rPost({ action: "check_now" }).then(function (d) {
+    restockChecking = false;
+    if (d && d.restock) { restockCfg = d.restock; syncRestockBtn(); }
+    renderRestock();
+    if (d && d.error) alert(d.error);
+    if (restockCfg && (restockCfg.probe_tasks || []).length) restockPollStart();
+  }).catch(function () {
+    restockChecking = false; renderRestock(); alert("检查失败，再试一次");
+  });
+}
+function closeRestock() {
+  var wrap = document.getElementById("restockWrap");
+  wrap.classList.remove("show"); wrap.setAttribute("aria-hidden", "true");
+  document.body.style.overflow = "";
+  restockPollStop();
+}
+function renderRestock() {
+  var c = restockCfg; if (!c) return;
+  if (restockAdd) { renderRestockAdd(); return; }
+  var rows = c.plans.map(function (p) {
+    var st = p.last_result === "unknown"
+      ? '<span class="rstatus unknown">无法识别</span>'
+      : p.status === "in" ? '<span class="rstatus in">有货</span>'
+      : p.status === "out" ? '<span class="rstatus out">售罄</span>'
+      : '<span class="rstatus unknown">未查</span>';
+    if (p.last_result === "unknown") st = '<span class="rstcol">' + st + '<span class="rerr">' + esc(p.last_error || "等下一轮检查确认原因") + '</span></span>';
+    var newMark = p.unseen
+      ? '<button type="button" class="rnew" onclick="event.stopPropagation();ackRestockPlan(\'' + esc(p.id) + '\')">🟢 新货上架 · 点我确认</button>'
+      : "";
+    var meta = [p.note, p.price !== null && p.price !== undefined ? "$" + p.price + "/年" : ""]
+      .filter(Boolean).join(" · ");
+    var coupon = p.coupon
+      ? '<div><button type="button" class="rcoupon" onclick="event.stopPropagation();copyRestockCoupon(this,\'' + esc(p.id) + '\')">优惠码 <b>' + esc(p.coupon) + '</b> · 点我复制</button></div>'
+      : '<div class="rmeta">优惠码：暂无</div>';
+    var openUrl = /^https?:\/\//i.test(p.order_url || "") ? p.order_url
+      : (/^https?:\/\//i.test(p.stock_url || "") ? p.stock_url : "");
+    var openBtn = openUrl ? '<a class="ropen" href="' + esc(openUrl) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">打开↗</a>' : "";
+    return '<div class="rrow plan" onclick="openRestockEdit(\'' + esc(p.id) + '\')">' +
+      '<div class="grow"><div class="rname">' + esc(p.name) + '</div>' +
+      (meta ? '<div class="rmeta">' + esc(meta) + '</div>' : "") + coupon + newMark + '</div>' +
+      '<div class="racts"><div class="ract1">' + st + '</div>' +
+      '<div class="ract2"><span onclick="event.stopPropagation()">' +
+      rSwitch(p.enabled, "toggleRestockPlan(\'" + esc(p.id) + "\', this.checked)", p.name + "开关") + '</span></div>' +
+      '<div class="ract3">' + openBtn +
+      '<button type="button" class="redit" onclick="event.stopPropagation();openRestockEdit(\'' + esc(p.id) + '\')">编辑</button>' +
+      '<button type="button" class="rdel" onclick="event.stopPropagation();deleteRestockPlan(\'' + esc(p.id) + '\')">删除</button></div></div></div>';
+  }).join("");
+  document.getElementById("restockBody").innerHTML =
+    '<div class="rsub">售罄变有货时通知：先方糖，方糖当天免费额度用完改 Telegram。持续有货不重复发。' +
+    '每档开关单独控制，关掉只停盯这一档。</div>' +
+    '<div class="rcard">' +
+    '<div class="rrow"><div class="grow"><div class="rname">补货提醒总开关</div>' +
+    '<div class="rmeta">关掉全部停查停通知，每档开关状态保留</div></div>' +
+    rSwitch(c.enabled, "toggleRestockMaster(this.checked)", "补货提醒总开关") + '</div>' +
+    '<div class="rrow"><div class="grow"><div class="rname">检查间隔</div>' +
+    '<div class="rmeta">默认 20 分钟，可调 5–120 分钟</div></div>' +
+    '<div class="rstep"><button type="button" onclick="stepRestockInterval(-5)">−</button>' +
+    '<b>' + c.interval_min + ' 分钟</b>' +
+    '<button type="button" onclick="stepRestockInterval(5)">＋</button></div></div>' +
+    '<div class="rrow"><div class="grow"><div class="rmeta">不用等自动检查，点一下马上查一轮（含探针代查）</div></div>' +
+    '<button type="button" class="rcheck" onclick="checkRestockNow()"' +
+    (restockChecking || !c.enabled ? " disabled" : "") + '>' +
+    (restockChecking ? "检查中…" : "立即检查") + '</button></div>' +
+    '</div>' +
+    '<div class="rcard">' + (rows || '<div class="rrow"><div class="grow rmeta">还没有盯货套餐，点下面新增</div></div>') + '</div>' +
+    '<button type="button" class="radd" onclick="openRestockAdd()">＋ 新增盯货套餐</button>' +
+    '<div class="rtimes">上次检查：' + rBj(c.last_check_at) + ' · 下次约 ' +
+    (c.enabled ? rBj(c.next_check_at) : "总开关已关") + '（北京时间）</div>';
+}
+function applyRestock(d) {
+  if (d && d.restock) { restockCfg = d.restock; syncRestockBtn(); renderRestock(); }
+  else if (d && d.error) alert(d.error);
+}
+function toggleRestockMaster(on) {
+  rPost({ action: "toggle_master", enabled: on }).then(applyRestock)
+    .catch(function () { alert("保存失败，再试一次"); renderRestock(); });
+}
+function toggleRestockPlan(id, on) {
+  rPost({ action: "toggle_plan", id: id, enabled: on }).then(applyRestock)
+    .catch(function () { alert("保存失败，再试一次"); renderRestock(); });
+}
+function stepRestockInterval(delta) {
+  var mins = Math.min(120, Math.max(5, restockCfg.interval_min + delta));
+  if (mins === restockCfg.interval_min) return;
+  rPost({ action: "set_interval", interval_min: mins }).then(applyRestock)
+    .catch(function () { alert("保存失败，再试一次"); });
+}
+function deleteRestockPlan(id) {
+  var p = restockCfg.plans.filter(function (x) { return x.id === id; })[0];
+  if (!confirm("删除「" + (p ? p.name : id) + "」？删掉后不再盯这一档。")) return;
+  rPost({ action: "delete_plan", id: id }).then(applyRestock)
+    .catch(function () { alert("删除失败，再试一次"); });
+}
+function copyRestockCoupon(btn, id) {
+  var p = restockCfg.plans.filter(function (x) { return x.id === id; })[0];
+  if (!p || !p.coupon) return;
+  var done = function () {
+    if (!btn) return;
+    var old = btn.innerHTML;
+    btn.innerHTML = "已复制 ✓";
+    setTimeout(function () { btn.innerHTML = old; }, 1600);
+  };
+  var fallback = function () {
+    var ta = document.createElement("textarea");
+    ta.value = p.coupon; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); done(); } catch (e) { alert("优惠码：" + p.coupon); }
+    document.body.removeChild(ta);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText)
+    navigator.clipboard.writeText(p.coupon).then(done).catch(fallback);
+  else fallback();
+}
+function ackRestockPlan(id) {
+  rPost({ action: "ack_plan", id: id }).then(applyRestock)
+    .catch(function () { alert("确认失败，再试一次"); });
+}
+function openRestockEdit(id) {
+  var p = restockCfg.plans.filter(function (x) { return x.id === id; })[0];
+  if (!p) return;
+  restockAdd = { id: p.id, stock_url: p.stock_url, name: p.name, note: p.note || "",
+    price: p.price === null || p.price === undefined ? "" : p.price,
+    status: p.status || "unknown", coupon: p.coupon || "",
+    coupon_note: p.coupon_note || "", order_url: p.order_url || "",
+    msg: "", fetched: false };
+  renderRestockAdd();
+}
+function openRestockAdd() {
+  restockAdd = { stock_url: "", name: "", note: "", price: "", status: "unknown",
+    coupon: "", coupon_note: "", order_url: "", msg: "", fetched: false };
+  renderRestockAdd();
+}
+function rField(id) { var el = document.getElementById(id); return el ? el.value.trim() : ""; }
+function renderRestockAdd() {
+  var a = restockAdd;
+  var auto = a.fetched ? '<span class="auto">自动获取 · 可改</span>' : "";
+  document.getElementById("restockBody").innerHTML =
+    '<div class="rform">' +
+    '<div class="rname" style="font-size:16px;margin-bottom:2px">' +
+    (a.id ? "编辑盯货套餐" : "新增盯货套餐") + '</div>' +
+    '<label>库存页地址</label>' +
+    '<input id="rStockUrl" type="url" placeholder="先粘贴库存页 / 套餐页地址，按回车自动获取" value="' + esc(a.stock_url) + '" onkeydown="if(event.key===\'Enter\'){event.preventDefault();fetchRestockInfo()}">' +
+    '<div class="rbtnrow"><button type="button" class="grey" id="rFetchBtn" onclick="fetchRestockInfo()">自动获取信息</button></div>' +
+    '<label>或者粘贴页面文字解析</label>' +
+    '<textarea id="rPaste" rows="3" placeholder="从商家页面复制套餐那段文字粘贴到这里，再点下面解析" style="resize:vertical">' + esc(a.paste || "") + '</textarea>' +
+    '<div class="rbtnrow"><button type="button" class="grey" id="rPasteBtn" onclick="parsePastedRestock()">解析粘贴文字</button></div>' +
+    '<div class="rmsg' + (a.msgOk ? " ok" : "") + '" id="rMsg" role="alert">' + esc(a.msg) + '</div>' +
+    '<div class="rsub" style="margin-top:8px">点一下（或在地址框按回车）自动填下面几项，填错的直接改，以你改的为准。' +
+    '优惠码只在添加时和有货上架时搜。</div>' +
+    '<label>套餐名' + auto + '</label><input id="rName" value="' + esc(a.name) + '" placeholder="例如：绿云 BudgetKVMAZ-2">' +
+    '<label>机房 / 配置说明' + auto + '</label><input id="rNote" value="' + esc(a.note) + '" placeholder="例如：凤凰城 · 2核4G · 4TB">' +
+    '<div class="half"><div><label>价格（美元/年）<span class="auto">自动 · 可改</span></label>' +
+    '<input id="rPrice" type="number" min="0" step="0.01" value="' + esc(a.price) + '" placeholder="没获取到，手动填"></div>' +
+    '<div><label>当前库存<span class="auto">自动 · 可改</span></label><select id="rStatus">' +
+    '<option value="unknown"' + (a.status === "unknown" ? " selected" : "") + '>未查/无法识别</option>' +
+    '<option value="out"' + (a.status === "out" ? " selected" : "") + '>售罄</option>' +
+    '<option value="in"' + (a.status === "in" ? " selected" : "") + '>有货</option></select></div></div>' +
+    '<label>优惠码' + auto + '</label><input id="rCoupon" value="' + esc(a.coupon) + '" placeholder="暂无（页面有就自动显示）">' +
+    '<label>下单链接' + auto + '</label><input id="rOrderUrl" type="url" value="' + esc(a.order_url) + '" placeholder="通知里点开直接下单（可留空）">' +
+    '<div class="rbtnrow"><button type="button" class="grey" onclick="restockAdd=null;renderRestock()">取消</button>' +
+    '<button type="button" class="blue" onclick="saveRestockAdd()">' +
+    (a.id ? "保存修改" : "保存并开始盯") + '</button></div>' +
+    '</div>';
+}
+function syncRestockForm() {
+  if (!restockAdd) return;
+  restockAdd.stock_url = rField("rStockUrl"); restockAdd.name = rField("rName");
+  restockAdd.note = rField("rNote"); restockAdd.price = rField("rPrice");
+  restockAdd.status = rField("rStatus"); restockAdd.coupon = rField("rCoupon");
+  restockAdd.order_url = rField("rOrderUrl");
+  var pasteEl = document.getElementById("rPaste");
+  if (pasteEl) restockAdd.paste = pasteEl.value;
+}
+function fetchRestockInfo() {
+  syncRestockForm();
+  var url = restockAdd.stock_url;
+  if (!url) { restockAdd.msgOk = false; restockAdd.msg = "先粘贴库存页地址，再点自动获取"; renderRestockAdd();
+    var u0 = document.getElementById("rStockUrl"); if (u0) { u0.classList.add("rbad"); u0.focus(); } return; }
+  restockAdd.msgOk = false; restockAdd.msg = "获取中…正在读取库存页，稍等几秒";
+  renderRestockAdd();
+  var btn = document.getElementById("rFetchBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "获取中…"; }
+  fetch("/api/restock/fetch-info", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: url }) }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d.pending && d.nonce) {
+      restockAdd.msgOk = false;
+      restockAdd.msg = "面板抓不到这个页面，已下发探针代抓，探针获取中…（探针约一分钟上报一次，领取加回传最长约三分钟，先别关）";
+      renderRestockAdd();
+      var started = Date.now(), late = false, lastStage = "";
+      var poll = function () {
+        if (!restockAdd) return;
+        fetch("/api/restock/fetch-info?nonce=" + encodeURIComponent(d.nonce))
+          .then(function (r) { return r.json(); }).then(function (pd) {
+            if (!restockAdd) return;
+            var elapsed = (Date.now() - started) / 1000;
+            if (pd.pending) {
+              if (elapsed < 300) {
+                var stageMsg = "探针代抓中：" + (pd.stage_text || "等待探针回传…") + "，先别关";
+                if (stageMsg !== lastStage) { lastStage = stageMsg; syncRestockForm();
+                  restockAdd.msgOk = false; restockAdd.msg = stageMsg; renderRestockAdd(); }
+                setTimeout(poll, 3000);
+              } else if (elapsed < 900) {
+                if (!late) { late = true; syncRestockForm(); restockAdd.msgOk = false;
+                  restockAdd.msg = "探针代抓还没回传，可以先手动填写；表单开着时回传到了会自动补上没填的项";
+                  renderRestockAdd(); }
+                setTimeout(poll, 15000);
+              } else {
+                syncRestockForm(); restockAdd.msgOk = false;
+                restockAdd.msg = "探针代抓超时没回传，手动填写下面几项再保存";
+                renderRestockAdd();
+              }
+              return;
+            }
+            if (late) { syncRestockForm(); applyFetchInfo(pd, true); }
+            else applyFetchInfo(pd);
+          }).catch(function () {
+            if ((Date.now() - started) / 1000 < 900) setTimeout(poll, late ? 15000 : 3000);
+          });
+      };
+      setTimeout(poll, 3000);
+      return;
+    }
+    applyFetchInfo(d);
+  }).catch(function () {
+    restockAdd.msgOk = false;
+    restockAdd.msg = "自动获取失败：网络请求没成功，可以手动填写下面几项再保存";
+    renderRestockAdd();
+  });
+}
+function parsePastedRestock() {
+  syncRestockForm();
+  var text = (restockAdd.paste || "").trim();
+  if (!text) { restockAdd.msgOk = false;
+    restockAdd.msg = "先把商家页面文字粘贴到上面框里，再点解析";
+    renderRestockAdd();
+    var p0 = document.getElementById("rPaste");
+    if (p0) { p0.classList.add("rbad"); p0.focus(); }
+    return; }
+  restockAdd.msgOk = false; restockAdd.msg = "解析中…";
+  renderRestockAdd();
+  fetch("/api/restock/parse-text", { method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text: text, url: restockAdd.stock_url || "" }) })
+    .then(function (r) { return r.json(); })
+    .then(function (d) { if (restockAdd) applyFetchInfo(d); })
+    .catch(function () { if (!restockAdd) return;
+      restockAdd.msgOk = false;
+      restockAdd.msg = "解析失败：网络请求没成功，可以手动填写下面几项再保存";
+      renderRestockAdd(); });
+}
+function rIsLabelName(n) { var t = String(n || "").replace(/&mdash;|&ndash;/gi, "—").trim(); if (/^(?:create|deploy|order|configure|checkout|buy|创建|新建|部署|订购|购买|配置|开通)\s*(?:a\s+|the\s+|your\s+|new\s+)?(?:vps|server|instance|服务器|实例|主机|云服务器)\b/i.test(t)) return true; return /^(?:cores?|cpu|vcpu|vcore|ram|memory|storage|disk|ssd|nvme|bandwidth|transfer|traffic|port|ipv4|ipv6|location|datacenter|region|os|内存|硬盘|存储|带宽|流量|端口|机房|数据中心|位置|操作系统)(?:\s*[:：]?\s*\d+(?:\.\d+)?\s*(?:GB|TB|MB|G|T)?)?$/i.test(String(n || "").trim()) || /^\d+(?:\.\d+)?\s*(?:GB|TB|MB|G|T)?\s*(?:cores?|cpu|ram|storage|bandwidth)$/i.test(String(n || "").trim()); }
+function rConfigMissing(note) {
+  var t = String(note || ""); var miss = [];
+  if (!/\d+\s*(?:核|vCPU|vCore|CPU|cores?)\b/i.test(t) && !/\d+C\d+G/i.test(t)) miss.push("CPU");
+  if (!/核\s*\d+(?:\.\d+)?\s*G/i.test(t) && !/\d+C\d+G/i.test(t) && !/\d+(?:\.\d+)?\s*G(?:B)?\s*(?:内存|RAM|Memory)/i.test(t) && !/(?:内存|RAM|Memory)\s*[:：]?\s*\d/i.test(t)) miss.push("内存");
+  if (!/\d+\s*G(?:B)?[^·]{0,10}(?:SSD|NVMe|固态硬盘|硬盘|磁盘|Disk|Storage)/i.test(t) && !/(?:SSD|NVMe|固态硬盘|硬盘|磁盘|Disk|Storage)[^·]{0,10}\d/i.test(t)) miss.push("磁盘");
+  if (!/Gbps|Mbps|Gb\/s|Mb\/s|带宽|端口/i.test(t)) miss.push("带宽");
+  if (!/\d+(?:\.\d+)?\s*(?:TB|GB)\s*(?:\/\s*月|月|流量|Bandwidth|Transfer)/i.test(t) && !/月流量|流量\s*[:：]?\s*\d/i.test(t)) miss.push("月流量");
+  return miss;
+}
+function applyFetchInfo(d, lateOnlyEmpty) {
+    if (d.error && !d.info) { restockAdd.msgOk = false; restockAdd.msg = "自动获取失败：" + d.error; renderRestockAdd(); return; }
+    var i = d.info || {};
+    restockAdd.fetched = true;
+    var filled = [];
+    if (i.name && !rIsLabelName(i.name) && !(lateOnlyEmpty && restockAdd.name && !rIsLabelName(restockAdd.name))) { restockAdd.name = i.name; filled.push("套餐名"); }
+    if (i.note && !(lateOnlyEmpty && restockAdd.note)) { restockAdd.note = i.note; filled.push("机房/配置"); }
+    if (i.price !== null && i.price !== undefined && !(lateOnlyEmpty && restockAdd.price !== "" && restockAdd.price !== null && restockAdd.price !== undefined)) { restockAdd.price = i.price; filled.push("价格"); }
+    if (i.status && i.status !== "unknown" && !(lateOnlyEmpty && restockAdd.status && restockAdd.status !== "unknown")) { restockAdd.status = i.status; filled.push("当前库存"); }
+    else if (i.status) restockAdd.status = i.status;
+    if (i.coupon) filled.push("优惠码");
+    restockAdd.coupon = i.coupon || restockAdd.coupon || "";
+    restockAdd.coupon_note = i.coupon_note || "";
+    if (i.order_url && !(lateOnlyEmpty && restockAdd.order_url)) { restockAdd.order_url = i.order_url; filled.push("下单链接"); }
+    var miss = (i.missing && i.missing.length) ? "没获取到：" + i.missing.join("、") + "，手动补上再保存" : "";
+    var cfgMiss = rConfigMissing(restockAdd.note);
+    if (cfgMiss.length) miss += (miss ? "。" : "") + "配置缺必填项：" + cfgMiss.join("、") + "，手动补上再保存";
+    restockAdd.msgOk = !d.error && !miss;
+    restockAdd.msg = (d.error ? "自动获取失败：" + d.error + "。" : "获取完成。")
+      + (filled.length ? "已填：" + filled.join("、") + "。" : "一项都没填上。")
+      + (i.name_note ? i.name_note + "。" : "") + (restockAdd.note ? "配置：" + restockAdd.note + "。" : "") + miss;
+    renderRestockAdd();
+}
+function saveRestockAdd() {
+  var body = { action: restockAdd.id ? "update_plan" : "add_plan", id: restockAdd.id || "",
+    stock_url: rField("rStockUrl"), name: rField("rName"),
+    note: rField("rNote"), price: rField("rPrice") === "" ? null : Number(rField("rPrice")),
+    status: rField("rStatus"), coupon: rField("rCoupon"),
+    coupon_note: restockAdd.coupon_note || "", order_url: rField("rOrderUrl") };
+  if (!body.stock_url || !body.name || body.price === null) {
+    syncRestockForm(); restockAdd.msgOk = false;
+    restockAdd.msg = !body.stock_url ? "还不能保存：库存页地址没填"
+      : !body.name ? "还不能保存：套餐名没填——先点上面「自动获取信息」，或手动填套餐名"
+      : "还不能保存：价格没填——自动获取没拿到价格，手动填上价格（美元/年）再保存";
+    renderRestockAdd();
+    var bad = document.getElementById(!body.stock_url ? "rStockUrl" : !body.name ? "rName" : "rPrice");
+    if (bad) { bad.classList.add("rbad"); bad.focus(); bad.scrollIntoView({ block: "center" }); }
+    return;
+  }
+  var cfgMiss = rConfigMissing(body.note);
+  if (cfgMiss.length && restockAdd.cfgConfirmed !== body.note) {
+    syncRestockForm(); restockAdd.cfgConfirmed = body.note; restockAdd.msgOk = false;
+    restockAdd.msg = "配置缺必填项：" + cfgMiss.join("、") + "。补上再保存；就这样存的话，再点一次保存确认";
+    renderRestockAdd();
+    var nb = document.getElementById("rNote");
+    if (nb) { nb.classList.add("rbad"); nb.focus(); nb.scrollIntoView({ block: "center" }); }
+    return;
+  }
+  rPost(body).then(function (d) {
+    if (d.error) { syncRestockForm(); restockAdd.msgOk = false; restockAdd.msg = "保存失败：" + d.error; renderRestockAdd(); return; }
+    restockAdd = null; applyRestock(d);
+  }).catch(function () { syncRestockForm(); restockAdd.msgOk = false; restockAdd.msg = "保存失败：网络请求没成功，再试一次"; renderRestockAdd(); });
+}
+/* 手机下拉刷新：仅首页顶部纵向下拉超阈值触发；弹出层打开/排序拖动/横滑时不触发。
+   松开后查 /api/state 版本号，有新版整页加载新版，无新版只刷新数据。 */
+var ptrEl = document.getElementById("ptr"), ptrTxt = document.getElementById("ptrTxt");
+var ptrOn = false, ptrBusy = false, ptrY0 = 0, ptrX0 = 0, ptrDy = 0;
+function ptrHide() { ptrEl.style.transform = "translate(-50%,-56px)"; ptrEl.classList.remove("busy"); }
+var ptrVerTimer = 0;
+function ptrShowVersion(txt) {
+  ptrTxt.textContent = txt;
+  ptrEl.classList.remove("busy");
+  ptrEl.style.transform = "translate(-50%,10px)";
+  clearTimeout(ptrVerTimer);
+  ptrVerTimer = setTimeout(function () { ptrBusy = false; ptrHide(); }, 2500);
+}
+function ptrVerNum(v) {
+  var m = /^v(\d+)\.(\d+)$/.exec(v || "");
+  return m ? Number(m[1]) * 1000 + Number(m[2]) : 0;
+}
+function ptrVersionMsg(pull, lastVer, ver, width, now) {
+  if ((pull && pull.v && pull.v !== ver) || (lastVer && ptrVerNum(ver) > ptrVerNum(lastVer))) {
+    return "已更新到 " + ver;
+  }
+  if (width <= 520 && pull && now - pull.t < 60000) return "已是最新 " + ver;
+  return null;
+}
+try {
+  var ptrPullRaw = localStorage.getItem("ptrPull");
+  var ptrPull = null;
+  if (ptrPullRaw) {
+    localStorage.removeItem("ptrPull");
+    try { ptrPull = JSON.parse(ptrPullRaw); } catch (e) {}
+  }
+  var ptrLastVer = localStorage.getItem("panelLastVersion");
+  localStorage.setItem("panelLastVersion", "__VERSION__");
+  var ptrMsg = ptrVersionMsg(ptrPull, ptrLastVer, "__VERSION__", window.innerWidth, Date.now());
+  if (ptrMsg) ptrShowVersion(ptrMsg);
+} catch (e) {}
+function ptrAllowed() {
+  return window.innerWidth <= 520 && curView === "home" && !editMode && !dragEl &&
+    window.scrollY <= 0 &&
+    document.getElementById("restockWrap").getAttribute("aria-hidden") === "true" &&
+    document.getElementById("cmpSheetWrap").getAttribute("aria-hidden") === "true";
+}
+document.addEventListener("touchstart", function (e) {
+  ptrOn = !ptrBusy && e.touches.length === 1 && ptrAllowed();
+  if (ptrOn) { clearTimeout(ptrVerTimer); ptrDy = 0; ptrY0 = e.touches[0].clientY; ptrX0 = e.touches[0].clientX; }
+}, { passive: true });
+document.addEventListener("touchmove", function (e) {
+  if (!ptrOn || e.touches.length !== 1) return;
+  var dy = e.touches[0].clientY - ptrY0, dx = e.touches[0].clientX - ptrX0;
+  if (Math.abs(dx) > 24 && Math.abs(dx) > Math.abs(dy)) { ptrOn = false; ptrHide(); return; }
+  if (dy <= 0) { ptrDy = 0; ptrHide(); return; }
+  ptrDy = dy;
+  if (dy > 8) e.preventDefault();
+  ptrTxt.textContent = dy > 70 ? "松开刷新" : "下拉刷新";
+  ptrEl.style.transform = "translate(-50%," + Math.min(dy * 0.55, 58) + "px)";
+}, { passive: false });
+document.addEventListener("touchend", function () {
+  if (!ptrOn) return;
+  ptrOn = false;
+  if (ptrDy <= 70) { ptrHide(); return; }
+  ptrBusy = true;
+  try { localStorage.setItem("ptrPull", JSON.stringify({ v: "__VERSION__", t: Date.now() })); } catch (e) {}
+  ptrTxt.textContent = "刷新中…";
+  ptrEl.classList.add("busy");
+  ptrEl.style.transform = "translate(-50%,10px)";
+  fetch("/api/state", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d.version && d.version !== "__VERSION__") {
+      try { localStorage.setItem("ptrPull", JSON.stringify({ v: "__VERSION__", to: d.version, t: Date.now() })); } catch (e) {}
+      location.reload(); return;
+    }
+    try { localStorage.removeItem("ptrPull"); } catch (e) {}
+    ptrShowVersion("已是最新 __VERSION__");
+    tick(true);
+  }).catch(function () {
+    try { localStorage.removeItem("ptrPull"); } catch (e) {}
+    ptrShowVersion("当前版本 __VERSION__");
+    tick(true);
+  });
+}, { passive: true });
+document.getElementById("restockBtn").addEventListener("click", openRestock);
+
+/* 备份导出/导入（全部设置；旧版无设置页，卡在首页最下面） */
+function backupMsg(t, err) {
+  var m = document.getElementById("backup_msg");
+  if (m) { m.textContent = t || ""; m.className = "backupmsg" + (err ? " err" : ""); }
+}
+function exportBackup() {
+  backupMsg("正在导出…");
+  fetch("/api/settings/export", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (out) {
+    try {
+      out.settings = out.settings || {};
+      var bp = {};
+      ["home_view_mode", "events_visible", "cmp_excluded_servers"].forEach(function (k) {
+        var val = localStorage.getItem(k); if (val != null) bp[k] = val;
+      });
+      out.settings.browser_prefs = bp;
+    } catch (e) {}
+    var blob = new Blob([JSON.stringify(out, null, 2)], { type: "application/json" });
+    var bj = new Date(Date.now() + 8 * 3600 * 1000);
+    var p2 = function (n) { return String(n).padStart(2, "0"); };
+    var fname = "vps-panel-备份-" + bj.getUTCFullYear() + p2(bj.getUTCMonth() + 1) + p2(bj.getUTCDate()) +
+      "-" + p2(bj.getUTCHours()) + p2(bj.getUTCMinutes()) + p2(bj.getUTCSeconds()) + ".json";
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = fname;
+    document.body.appendChild(a); a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    backupMsg("已导出 " + fname + "（含 Token 和推送密钥，别发给别人）");
+  }).catch(function () { backupMsg("导出失败，再试一次", 1); });
+}
+function importBackupFile(input) {
+  var file = input.files && input.files[0];
+  if (!file) return;
+  file.text().then(function (raw) { importBackup(raw, file.name); })
+    .catch(function () { backupMsg("读文件失败，再试一次", 1); });
+  input.value = "";
+}
+function importBackup(rawOverride, sourceName) {
+  var raw = (rawOverride == null ? document.getElementById("import_text").value : String(rawOverride)).trim();
+  if (!raw) { backupMsg(sourceName ? "选取的文件是空的" : "导入框是空的，先选取文件或把备份 JSON 粘贴进来", 1); return; }
+  var data;
+  try { data = JSON.parse(raw); } catch (e) {
+    backupMsg(sourceName ? "选取的文件不是完整的 JSON，请确认选的是备份文件" : "粘贴的内容不是完整的 JSON（可能没复制全），请重新全选复制再粘贴", 1);
+    return;
+  }
+  if (!confirm("导入会覆盖服务器与全部设置（现有登录账号不变），确定导入？")) return;
+  backupMsg("正在导入…");
+  fetch("/api/settings/import", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data) }).then(function (r) { return r.json(); }).then(function (d) {
+    if (!d.ok) { backupMsg("导入失败：" + (d.error || "未知错误"), 1); return; }
+    try {
+      var bp2 = data && data.settings && data.settings.browser_prefs;
+      if (bp2 && typeof bp2 === "object") {
+        ["home_view_mode", "events_visible", "cmp_excluded_servers"].forEach(function (k) {
+          if (typeof bp2[k] === "string") localStorage.setItem(k, bp2[k]);
+        });
+      }
+    } catch (e) {}
+    backupMsg("导入完成：服务器 " + d.servers + " 台" + (d.login_preserved ? "；登录账号保持不变" : "") + "，正在刷新…");
+    setTimeout(function () { location.reload(); }, 800);
+  }).catch(function () { backupMsg("导入失败：网络请求没成功，再试一次", 1); });
+}
+
 loadDomains();
 
 </script>
@@ -3831,15 +6098,50 @@ class Handler(BaseHTTPRequestHandler):
                 return self._need_auth()
             now = int(time.time())
             sync_ip_geo_async(self.cfg)
-            data = {"servers": [server_view(s, now, i) for i, s in enumerate(self.cfg.get("servers", []))],
+            rcfg = restock_cfg(self.cfg, persist=True)
+            data = {"version": PANEL_VERSION,
+                    "servers": [server_view(s, now, i) for i, s in enumerate(self.cfg.get("servers", []))],
                     "group_labels": group_labels_of(self.cfg),
-                    "home_groups": home_groups_of(self.cfg)}
+                    "home_groups": home_groups_of(self.cfg),
+                    "monitor": {"paused": monitor_paused(self.cfg)},
+                    "restock_unseen": sum(1 for x in rcfg["plans"] if x["unseen"])}
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif path == "/api/restock":
+            if not self._auth_ok():
+                return self._need_auth()
+            return self._send_json({"ok": True,
+                                    "restock": restock_view(restock_cfg(self.cfg, persist=True), int(time.time()))})
+        elif path == "/api/restock/fetch-info":
+            if not self._auth_ok():
+                return self._need_auth()
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            nonce = (qs.get("nonce") or [""])[0]
+            rcfg = restock_cfg(self.cfg)
+            task = next((t for t in rcfg["fetch_tasks"] if t["nonce"] == nonce), None)
+            if not task:
+                return self._send_json({"ok": False, "error": "探针代抓任务已过期，重新点自动获取"}, 404)
+            if not task["result"]:
+                out = {"ok": False, "pending": True}
+                out.update(fetch_task_stage(task, int(time.time())))
+                return self._send_json(out)
+            rcfg["fetch_tasks"] = [t for t in rcfg["fetch_tasks"] if t is not task]
+            self.cfg["restock"] = rcfg
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
+            if task["result"].get("ok"):
+                return self._send_json({"ok": True, "info": task["result"]["info"]})
+            return self._send_json({"ok": False, "error": task["result"].get("error", "")})
+        elif path == "/api/settings/export":
+            if not self._auth_ok():
+                return self._need_auth()
+            return self._send_json(export_backup(self.cfg))
         elif path == "/api/domain-reminders":
             if not self._auth_ok():
                 return self._need_auth()
@@ -3921,7 +6223,7 @@ class Handler(BaseHTTPRequestHandler):
             bg = str(self.cfg.get("bg_color") or "")
             if not valid_color(bg):
                 bg = "#eef1f4"
-            page = DASHBOARD_HTML.replace("__SITE_TITLE__", title).replace("__BG_COLOR__", bg)
+            page = DASHBOARD_HTML.replace("__SITE_TITLE__", title).replace("__BG_COLOR__", bg).replace("__VERSION__", PANEL_VERSION)
             body = page.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -4044,7 +6346,7 @@ class Handler(BaseHTTPRequestHandler):
             _clen = int(self.headers.get("Content-Length", 0) or 0)
         except Exception:
             _clen = 0
-        if _clen > 1048576:
+        if _clen > (33554432 if path == "/api/settings/import" else 1048576):
             self.send_response(413)
             self.end_headers()
             return
@@ -4052,6 +6354,181 @@ class Handler(BaseHTTPRequestHandler):
             return self._handle_login()
         if path == "/api/pair":
             return self._handle_pair()
+        if path in ("/api/restock", "/api/restock/fetch-info", "/api/restock/parse-text",
+                    "/api/settings/import"):
+            if not self._auth_ok():
+                return self._need_auth()
+            if not self._same_origin():
+                return self._send_json({"error": "请求来源不对"}, 403)
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("not an object")
+            except Exception:
+                return self._send_json({"error": "请求格式不对"}, 400)
+            now = int(time.time())
+            if path == "/api/settings/import":
+                res = import_backup(self.cfg, data, now)
+                if res.get("error"):
+                    return self._send_json({"ok": False, "error": res["error"]}, res.get("status", 400))
+                return self._send_json(res)
+            if path == "/api/restock/parse-text":
+                text = str(data.get("text") or "")[:65536]
+                if not text.strip():
+                    return self._send_json({"ok": False, "error": "先把商家页面文字粘贴进来，再点解析"}, 400)
+                url = data.get("url") if data.get("url") and validate_public_url(data["url"])["ok"] else ""
+                return self._send_json({"ok": True, "info": parse_pasted_text(text, url)})
+            if path == "/api/restock/fetch-info":
+                v = validate_public_url(data.get("url") or "")
+                if not v["ok"]:
+                    return self._send_json({"error": v["error"]}, 400)
+                page = fetch_stock_page(v["url"])
+                if not page["ok"]:
+                    slug = plan_info_from_url(v["url"])
+                    missing = []
+                    if not slug["name"]:
+                        missing.append("套餐名")
+                    if not slug["note"]:
+                        missing.append("机房/配置说明")
+                    missing += ["价格", "当前库存"]
+                    info = {"name": slug["name"], "note": slug["note"], "price": None,
+                            "status": "unknown", "coupon": "", "coupon_note": "",
+                            "order_url": v["url"], "missing": missing}
+                    if _probe_online_count(now) <= 0:
+                        return self._send_json({"ok": False, "info": info,
+                            "error": page["error"] + "，且无在线探针可代抓，已按地址先填能填的，其余手动补"})
+                    rcfg = restock_cfg(self.cfg)
+                    task = queue_fetch_task(rcfg, v["url"], now)
+                    self.cfg["restock"] = rcfg
+                    try:
+                        save_config(self.cfg)
+                    except Exception:
+                        pass
+                    out = {"ok": False, "pending": True, "nonce": task["nonce"], "info": info,
+                           "error": page["error"] + "，已下发探针代抓这个页面，稍等自动填"}
+                    out.update(fetch_task_stage(task, now))
+                    return self._send_json(out)
+                return self._send_json({"ok": True,
+                                        "info": parse_plan_info(page["text"], page["final_url"] or v["url"])})
+            # /api/restock 动作
+            rcfg = restock_cfg(self.cfg, persist=True)
+            action = str(data.get("action") or "")
+            if action == "check_now":
+                if not rcfg["enabled"]:
+                    return self._send_json({"ok": False, "error": "补货提醒总开关关着，先打开再检查",
+                                            "restock": restock_view(rcfg, now)}, 409)
+                if monitor_paused(self.cfg):
+                    return self._send_json({"ok": False, "error": "监控总开关暂停中，恢复监控后才能检查",
+                                            "restock": restock_view(rcfg, now)}, 409)
+                wait = RESTOCK_MANUAL_MIN_GAP_SEC - (now - (rcfg["last_manual_check_at"] or 0))
+                if rcfg["last_manual_check_at"] and wait > 0:
+                    return self._send_json({"ok": False, "wait_sec": wait,
+                        "error": "刚查过，%d 秒后再点立即检查" % wait,
+                        "restock": restock_view(rcfg, now)}, 429)
+                rcfg["last_manual_check_at"] = now
+                self.cfg["restock"] = rcfg
+                try:
+                    save_config(self.cfg)
+                except Exception:
+                    pass
+                res = check_restock(self.cfg, now, force=True)
+                return self._send_json({"ok": True, "checked": res["checked"],
+                                        "notified": res["notified"],
+                                        "restock": restock_view(restock_cfg(self.cfg), now)})
+            plan = next((x for x in rcfg["plans"] if x["id"] == str(data.get("id") or "")), None)
+            if action == "toggle_master":
+                if not isinstance(data.get("enabled"), bool):
+                    return self._send_json({"error": "enabled 必须是 true 或 false"}, 400)
+                rcfg["enabled"] = data["enabled"]  # 每档开关不动
+            elif action == "set_interval":
+                try:
+                    mins = int(data.get("interval_min"))
+                except (TypeError, ValueError):
+                    mins = 0
+                if not RESTOCK_MIN_INTERVAL <= mins <= RESTOCK_MAX_INTERVAL:
+                    return self._send_json(
+                        {"error": "检查间隔填 %d-%d 分钟" % (RESTOCK_MIN_INTERVAL, RESTOCK_MAX_INTERVAL)}, 400)
+                rcfg["interval_min"] = mins
+            elif action == "toggle_plan":
+                if not plan:
+                    return self._send_json({"error": "套餐不存在"}, 404)
+                if not isinstance(data.get("enabled"), bool):
+                    return self._send_json({"error": "enabled 必须是 true 或 false"}, 400)
+                plan["enabled"] = data["enabled"]  # 只动这一档
+            elif action == "ack_plan":
+                if not plan:
+                    return self._send_json({"error": "套餐不存在"}, 404)
+                plan["unseen"] = False
+                plan["acked"] = True
+            elif action == "delete_plan":
+                if not plan:
+                    return self._send_json({"error": "套餐不存在"}, 404)
+                rcfg["plans"] = [x for x in rcfg["plans"] if x["id"] != plan["id"]]
+            elif action in ("add_plan", "update_plan"):
+                stock_v = validate_public_url(data.get("stock_url") or "")
+                if not stock_v["ok"]:
+                    return self._send_json({"error": "库存页地址：" + stock_v["error"]}, 400)
+                order_url = str(data.get("order_url") or "").strip()
+                if order_url:
+                    ov = validate_public_url(order_url)
+                    if not ov["ok"]:
+                        return self._send_json({"error": "下单链接：" + ov["error"]}, 400)
+                    order_url = ov["url"]
+                if not str(data.get("name") or "").strip():
+                    return self._send_json({"error": "套餐名不能为空"}, 400)
+                if action == "add_plan":
+                    if len(rcfg["plans"]) >= RESTOCK_MAX_PLANS:
+                        return self._send_json(
+                            {"error": "最多盯 %d 档，先删掉不盯的" % RESTOCK_MAX_PLANS}, 400)
+                    new_plan = normalize_restock_plan({
+                        "id": "r" + secrets.token_hex(6), "name": data.get("name"),
+                        "note": data.get("note"), "price": data.get("price"),
+                        "stock_url": stock_v["url"], "order_url": order_url, "enabled": True,
+                        "status": data.get("status") if data.get("status") in ("in", "out") else "unknown",
+                        "last_result": data.get("status") if data.get("status") in ("in", "out") else "",
+                        "last_checked_at": now, "coupon": data.get("coupon"),
+                        "coupon_note": data.get("coupon_note"),
+                        "coupon_at": now if data.get("coupon") else 0})
+                    if not new_plan:
+                        return self._send_json({"error": "套餐信息不完整"}, 400)
+                    rcfg["plans"].append(new_plan)
+                else:
+                    if not plan:
+                        return self._send_json({"error": "套餐不存在"}, 404)
+                    addr_changed = stock_v["url"] != plan["stock_url"]
+                    coupon_in = str(data.get("coupon") or "") if data.get("coupon") is not None else plan["coupon"]
+                    merged_in = dict(plan, name=data.get("name"), note=data.get("note"),
+                                     price=data.get("price"), stock_url=stock_v["url"],
+                                     order_url=order_url)
+                    if addr_changed:
+                        merged_in.update({
+                            "status": data.get("status") if data.get("status") in ("in", "out") else "unknown",
+                            "last_result": data.get("status") if data.get("status") in ("in", "out") else "",
+                            "last_error": "", "unseen": False,
+                            "coupon": "" if coupon_in == plan["coupon"] else coupon_in,
+                            "coupon_note": "" if coupon_in == plan["coupon"]
+                                           else (data.get("coupon_note") if data.get("coupon_note") is not None
+                                                 else plan["coupon_note"]),
+                            "coupon_at": 0 if coupon_in == plan["coupon"] else now})
+                    else:
+                        merged_in["coupon"] = coupon_in
+                        merged_in["coupon_note"] = data.get("coupon_note")                             if data.get("coupon_note") is not None else plan["coupon_note"]
+                        if data.get("status") in ("in", "out"):
+                            merged_in.update({"status": data["status"],
+                                              "last_result": data["status"], "last_error": ""})
+                    merged = normalize_restock_plan(merged_in)
+                    if not merged:
+                        return self._send_json({"error": "套餐信息不完整"}, 400)
+                    plan.update(merged)
+            else:
+                return self._send_json({"error": "未知操作"}, 400)
+            self.cfg["restock"] = rcfg
+            try:
+                save_config(self.cfg)
+            except Exception:
+                return self._send_json({"error": "保存失败"}, 500)
+            return self._send_json({"ok": True, "restock": restock_view(rcfg, now)})
         if path == "/api/domain-reminders":
             if not self._auth_ok():
                 return self._need_auth()
@@ -4289,12 +6766,44 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         handle_report(srv, payload, self.cfg)
+        # 补货探针：只收与已下发任务 nonce + 地址对得上的回传，
+        # 再把待抓任务随回包下发（窄能力，无命令执行）。
+        restock_probe = []
+        try:
+            now = int(time.time())
+            rcfg = restock_cfg(self.cfg)
+            before_probe = json.dumps(rcfg, sort_keys=True, ensure_ascii=False)
+            results = payload.get("restock_probe_results")
+            if isinstance(results, list) and results:
+                def _persist_probe():
+                    self.cfg["restock"] = rcfg
+                    save_config(self.cfg)
+                def _notify_probe(text, plan):
+                    res = notify_restock(self.cfg, text, now)
+                    if res["ok"]:
+                        db_add_event("", "restock", text.split("\n")[0])
+                    return res
+                apply_probe_results(self.cfg, rcfg, results, now, server_id=srv["id"],
+                                    probe_count=max(1, _probe_online_count(now)),
+                                    notify_fn=_notify_probe, persist_fn=_persist_probe)
+            restock_probe = take_probe_tasks(rcfg, srv["id"], now)
+            if json.dumps(rcfg, sort_keys=True, ensure_ascii=False) != before_probe:
+                self.cfg["restock"] = rcfg
+                try:
+                    save_config(self.cfg)
+                except Exception:
+                    pass
+        except Exception:
+            restock_probe = []
         ins = throttle_instruction(srv, int(time.time()))
         lv = latest_versions()
         upd = {}
         if lv.get("agent_sha"):
             upd = {"agent_sha": lv["agent_sha"], "agent_url": "/dl/agent.sh"}
-        body = json.dumps({"ok": True, "throttle": ins, "update": upd}, ensure_ascii=False).encode("utf-8")
+        resp_obj = {"ok": True, "throttle": ins, "update": upd}
+        if restock_probe:
+            resp_obj["restock_probe"] = restock_probe[:8]
+        body = json.dumps(resp_obj, ensure_ascii=False).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -5181,7 +7690,13 @@ write_agent_sh() {
 mkdir -p "$1"
 cat > "$1/agent.sh" <<'VPS_AGENT_SH_EOF'
 #!/usr/bin/env bash
-# Vps Panel 采集端：在被监控的服务器上运行，只向面板上报数据，不监听任何端口，不接受任何指令。
+# Vps Panel 采集端：在被监控的服务器上运行，只向面板上报数据，不监听任何端口。
+# 唯一例外（补货代查）：面板回包里可能带 restock_probe 列表——那是管理员自己在
+# 面板「补货提醒」里配置的公开库存页/下单页地址，面板自己抓取被商家站人机
+# 验证拦住时，请探针代抓这几个公开网页并随下次上报回传状态码+关键片段。
+# 硬限制：只抓下发列表里的地址（http/https 公网，拒绝内网/带账号密码地址，
+# 跳转逐跳校验），每页超时 8 秒、最多读 512KB、每轮最多 8 个任务。
+# 除此之外不接受任何指令：没有命令执行、没有任意地址抓取。
 # 配置文件：/opt/vps-agent/agent.conf（PANEL_URL / TOKEN / INTERVAL / PING_TARGETS）
 set -u
 
@@ -5195,6 +7710,8 @@ AUTO_UPDATE="${AUTO_UPDATE:-1}"
 THROTTLE_STATE="$(dirname "$CONF")/throttle.state"
 THROTTLE_HOLD="$(dirname "$CONF")/throttle.hold"
 LOSS_STATE="$(dirname "$CONF")/loss.state"
+PROBE_RESULTS="$(dirname "$CONF")/probe-results.json"
+PROBE_STATE="$(dirname "$CONF")/probe.state"
 TCP_RETRANS_STATE="$(dirname "$CONF")/tcp_retrans.state"
 PING_TARGETS="${PING_TARGETS:-电信|202.102.134.68,联通|210.21.196.6,移动|211.136.192.6}"
 SELF_PATH="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
@@ -5761,9 +8278,14 @@ collect_and_send() {
   tstate=$(throttle_state_get mode); [ -z "$tstate" ] && tstate="none"
   twant=$(throttle_state_get want)
   if [ "$tstate" = "none" ] && { [ "$twant" = "limit" ] || [ "$twant" = "cutoff" ]; } && test -f "$THROTTLE_HOLD"; then tstate="held"; fi
+  local probe_json="[]"
+  if [ -f "$PROBE_RESULTS" ]; then
+    probe_json=$(cat "$PROBE_RESULTS" 2>/dev/null)
+    case "$probe_json" in '['*']') ;; *) probe_json="[]";; esac
+  fi
   local json
-  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","ip4":"%s","ip6":"%s","os":"%s","arch":"%s","virt":"%s","created":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s"}' \
-    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$ip4addr" "$ip6addr" "$osname" "$(json_escape "$ARCH_NAME")" "$(json_escape "$VIRT_NAME")" "$(json_escape "$CREATED_DATE")" "$vrx" "$vtx" "$tstate" "$AGENT_SHA")
+  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","ip4":"%s","ip6":"%s","os":"%s","arch":"%s","virt":"%s","created":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s","restock_probe_results":%s}' \
+    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$ip4addr" "$ip6addr" "$osname" "$(json_escape "$ARCH_NAME")" "$(json_escape "$VIRT_NAME")" "$(json_escape "$CREATED_DATE")" "$vrx" "$vtx" "$tstate" "$AGENT_SHA" "$probe_json")
 
   local resp rc
   local hdrf
@@ -5777,7 +8299,153 @@ collect_and_send() {
   rc=$?
   rm -f "$hdrf"
   reconcile_throttle "$resp" "$rc"
+  if [ "$rc" = "0" ] && [ "$probe_json" != "[]" ]; then
+    rm -f "$PROBE_RESULTS"
+  fi
+  run_restock_probe "$resp"
   check_update "$resp"
+}
+
+# 补货代查：只抓面板回包 restock_probe 里列出的公开库存页（管理员自己
+# 配置的地址），回传状态码+关键片段。见文件头边界说明。
+run_restock_probe() {
+  local resp=$1
+  case "$resp" in *'"restock_probe"'*) ;; *) return;; esac
+  command -v python3 >/dev/null 2>&1 || return
+  PROBE_RESP="$resp" PROBE_OUT="$PROBE_RESULTS" PROBE_STATE_FILE="$PROBE_STATE" python3 - <<'PYEOF2' 2>/dev/null
+import json, os, re, socket, ipaddress, urllib.request, urllib.error, urllib.parse, time
+try:
+    tasks = json.loads(os.environ.get("PROBE_RESP", "{}")).get("restock_probe") or []
+except Exception:
+    tasks = []
+if not isinstance(tasks, list) or not tasks:
+    raise SystemExit
+state_file = os.environ.get("PROBE_STATE_FILE", "")
+seen = set()
+try:
+    seen = set(open(state_file).read().split())
+except Exception:
+    pass
+def public_url(u):
+    try:
+        p = urllib.parse.urlparse(u)
+    except Exception:
+        return False
+    if p.scheme not in ("http", "https") or p.username or p.password or not p.hostname:
+        return False
+    host = p.hostname.lower()
+    if host == "localhost" or host.endswith(".local") or host.endswith(".internal"):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except Exception:
+            return False
+        # Explicit internal ranges only: is_private also flags the
+        # 198.18/15 fake-IP range some proxy DNS setups return for
+        # every public name, which would disable probing entirely.
+        nets = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+                "169.254.0.0/16", "100.64.0.0/10", "0.0.0.0/8", "224.0.0.0/4",
+                "::1/128", "fe80::/10", "fc00::/7"]
+        if any(ip in ipaddress.ip_network(n) for n in nets):
+            return False
+    return True
+class GuardedRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not public_url(newurl):
+            raise urllib.error.URLError("redirect to non-public url refused")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+opener = urllib.request.build_opener(GuardedRedirect)
+KEYS = ["out of stock", "sold out", "available", "availability", "in stock",
+        "add to cart", "order now", "configure", "root password", "coupon",
+        "promo", "last checked", "售罄", "缺货", "有货", "优惠码", "just a moment",
+        "one moment, please", "attention required", "verify you are human"]
+def snippet(text, name=""):
+    low = text.lower()
+    parts, used = [], []
+    # Plan-name window first: category/list pages carry many plans and
+    # the verdict is the marker nearest this plan's name; keyword-only
+    # snippets lost the name and mixed other plans' markers in.
+    words = [w for w in re.split(r"[\s·]+", str(name or "")) if w]
+    cands = []
+    for n in range(len(words), 1, -1):
+        cands.append(" ".join(words[len(words)-n:]))
+    if len(words) > 2:
+        cands.append(" ".join(words[1:]))
+    for w in words:
+        if len(w) >= 3 and any(c.isalpha() for c in w) and any(c.isdigit() for c in w):
+            cands.append(w)
+    for tok in sorted(set(cands), key=len, reverse=True):
+        i = low.find(tok.lower())
+        if i >= 0:
+            a, b = max(0, i - 200), min(len(text), i + 900)
+            parts.append(text[a:b]); used.append((a, b))
+            break
+    for k in KEYS:
+        start = 0
+        for _ in range(3):
+            i = low.find(k, start)
+            if i < 0:
+                break
+            a, b = max(0, i - 300), min(len(text), i + 500)
+            if not any(a < ub and b > ua for ua, ub in used):
+                parts.append(text[a:b])
+                used.append((a, b))
+            start = i + len(k)
+            if sum(len(x) for x in parts) > 11000:
+                break
+    if not parts and text:
+        parts.append(text[:1500])
+    return "\n".join(parts)[:60000]
+results = []
+for t in tasks[:8]:
+    if not isinstance(t, dict):
+        continue
+    nonce = str(t.get("nonce", ""))[:64]
+    if not nonce or nonce in seen:
+        continue
+    seen.add(nonce)
+    pages = []
+    for u in (t.get("urls") or [])[:4]:
+        u = str(u)[:600]
+        if not public_url(u):
+            continue
+        status, text = 0, ""
+        try:
+            req = urllib.request.Request(u, headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
+            with opener.open(req, timeout=8) as r:
+                status = int(r.status or 0)
+                text = r.read(512 * 1024).decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            status = int(e.code or 0)
+            try:
+                text = e.read(512 * 1024).decode("utf-8", "replace")
+            except Exception:
+                text = ""
+        except Exception:
+            status, text = 0, ""
+        pages.append({"url": u, "status": status, "text": text[:60000] if t.get("kind") == "fetch" else snippet(text, t.get("name", ""))})
+    if pages:
+        results.append({"nonce": nonce, "plan_id": str(t.get("plan_id", ""))[:64], "pages": pages})
+try:
+    with open(state_file, "w") as f:
+        f.write(" ".join(sorted(seen)[-64:]))
+except Exception:
+    pass
+if results:
+    out = os.environ.get("PROBE_OUT", "")
+    tmp = out + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(results, f)
+    os.replace(tmp, out)
+PYEOF2
 }
 
 check_update() {
@@ -6909,7 +9577,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261229.12）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261230.35）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"

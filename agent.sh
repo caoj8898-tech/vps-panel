@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
-# Vps Panel 采集端：在被监控的服务器上运行，只向面板上报数据，不监听任何端口，不接受任何指令。
+# Vps Panel 采集端：在被监控的服务器上运行，只向面板上报数据，不监听任何端口。
+# 唯一例外（补货代查）：面板回包里可能带 restock_probe 列表——那是管理员自己在
+# 面板「补货提醒」里配置的公开库存页/下单页地址，面板自己抓取被商家站人机
+# 验证拦住时，请探针代抓这几个公开网页并随下次上报回传状态码+关键片段。
+# 硬限制：只抓下发列表里的地址（http/https 公网，拒绝内网/带账号密码地址，
+# 跳转逐跳校验），每页超时 8 秒、最多读 512KB、每轮最多 8 个任务。
+# 除此之外不接受任何指令：没有命令执行、没有任意地址抓取。
 # 配置文件：/opt/vps-agent/agent.conf（PANEL_URL / TOKEN / INTERVAL / PING_TARGETS）
 set -u
 
@@ -13,6 +19,8 @@ AUTO_UPDATE="${AUTO_UPDATE:-1}"
 THROTTLE_STATE="$(dirname "$CONF")/throttle.state"
 THROTTLE_HOLD="$(dirname "$CONF")/throttle.hold"
 LOSS_STATE="$(dirname "$CONF")/loss.state"
+PROBE_RESULTS="$(dirname "$CONF")/probe-results.json"
+PROBE_STATE="$(dirname "$CONF")/probe.state"
 TCP_RETRANS_STATE="$(dirname "$CONF")/tcp_retrans.state"
 PING_TARGETS="${PING_TARGETS:-电信|202.102.134.68,联通|210.21.196.6,移动|211.136.192.6}"
 SELF_PATH="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
@@ -579,9 +587,14 @@ collect_and_send() {
   tstate=$(throttle_state_get mode); [ -z "$tstate" ] && tstate="none"
   twant=$(throttle_state_get want)
   if [ "$tstate" = "none" ] && { [ "$twant" = "limit" ] || [ "$twant" = "cutoff" ]; } && test -f "$THROTTLE_HOLD"; then tstate="held"; fi
+  local probe_json="[]"
+  if [ -f "$PROBE_RESULTS" ]; then
+    probe_json=$(cat "$PROBE_RESULTS" 2>/dev/null)
+    case "$probe_json" in '['*']') ;; *) probe_json="[]";; esac
+  fi
   local json
-  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","ip4":"%s","ip6":"%s","os":"%s","arch":"%s","virt":"%s","created":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s"}' \
-    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$ip4addr" "$ip6addr" "$osname" "$(json_escape "$ARCH_NAME")" "$(json_escape "$VIRT_NAME")" "$(json_escape "$CREATED_DATE")" "$vrx" "$vtx" "$tstate" "$AGENT_SHA")
+  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","ip4":"%s","ip6":"%s","os":"%s","arch":"%s","virt":"%s","created":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s","restock_probe_results":%s}' \
+    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$ip4addr" "$ip6addr" "$osname" "$(json_escape "$ARCH_NAME")" "$(json_escape "$VIRT_NAME")" "$(json_escape "$CREATED_DATE")" "$vrx" "$vtx" "$tstate" "$AGENT_SHA" "$probe_json")
 
   local resp rc
   local hdrf
@@ -595,7 +608,153 @@ collect_and_send() {
   rc=$?
   rm -f "$hdrf"
   reconcile_throttle "$resp" "$rc"
+  if [ "$rc" = "0" ] && [ "$probe_json" != "[]" ]; then
+    rm -f "$PROBE_RESULTS"
+  fi
+  run_restock_probe "$resp"
   check_update "$resp"
+}
+
+# 补货代查：只抓面板回包 restock_probe 里列出的公开库存页（管理员自己
+# 配置的地址），回传状态码+关键片段。见文件头边界说明。
+run_restock_probe() {
+  local resp=$1
+  case "$resp" in *'"restock_probe"'*) ;; *) return;; esac
+  command -v python3 >/dev/null 2>&1 || return
+  PROBE_RESP="$resp" PROBE_OUT="$PROBE_RESULTS" PROBE_STATE_FILE="$PROBE_STATE" python3 - <<'PYEOF2' 2>/dev/null
+import json, os, re, socket, ipaddress, urllib.request, urllib.error, urllib.parse, time
+try:
+    tasks = json.loads(os.environ.get("PROBE_RESP", "{}")).get("restock_probe") or []
+except Exception:
+    tasks = []
+if not isinstance(tasks, list) or not tasks:
+    raise SystemExit
+state_file = os.environ.get("PROBE_STATE_FILE", "")
+seen = set()
+try:
+    seen = set(open(state_file).read().split())
+except Exception:
+    pass
+def public_url(u):
+    try:
+        p = urllib.parse.urlparse(u)
+    except Exception:
+        return False
+    if p.scheme not in ("http", "https") or p.username or p.password or not p.hostname:
+        return False
+    host = p.hostname.lower()
+    if host == "localhost" or host.endswith(".local") or host.endswith(".internal"):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except Exception:
+            return False
+        # Explicit internal ranges only: is_private also flags the
+        # 198.18/15 fake-IP range some proxy DNS setups return for
+        # every public name, which would disable probing entirely.
+        nets = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+                "169.254.0.0/16", "100.64.0.0/10", "0.0.0.0/8", "224.0.0.0/4",
+                "::1/128", "fe80::/10", "fc00::/7"]
+        if any(ip in ipaddress.ip_network(n) for n in nets):
+            return False
+    return True
+class GuardedRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not public_url(newurl):
+            raise urllib.error.URLError("redirect to non-public url refused")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+opener = urllib.request.build_opener(GuardedRedirect)
+KEYS = ["out of stock", "sold out", "available", "availability", "in stock",
+        "add to cart", "order now", "configure", "root password", "coupon",
+        "promo", "last checked", "售罄", "缺货", "有货", "优惠码", "just a moment",
+        "one moment, please", "attention required", "verify you are human"]
+def snippet(text, name=""):
+    low = text.lower()
+    parts, used = [], []
+    # Plan-name window first: category/list pages carry many plans and
+    # the verdict is the marker nearest this plan's name; keyword-only
+    # snippets lost the name and mixed other plans' markers in.
+    words = [w for w in re.split(r"[\s·]+", str(name or "")) if w]
+    cands = []
+    for n in range(len(words), 1, -1):
+        cands.append(" ".join(words[len(words)-n:]))
+    if len(words) > 2:
+        cands.append(" ".join(words[1:]))
+    for w in words:
+        if len(w) >= 3 and any(c.isalpha() for c in w) and any(c.isdigit() for c in w):
+            cands.append(w)
+    for tok in sorted(set(cands), key=len, reverse=True):
+        i = low.find(tok.lower())
+        if i >= 0:
+            a, b = max(0, i - 200), min(len(text), i + 900)
+            parts.append(text[a:b]); used.append((a, b))
+            break
+    for k in KEYS:
+        start = 0
+        for _ in range(3):
+            i = low.find(k, start)
+            if i < 0:
+                break
+            a, b = max(0, i - 300), min(len(text), i + 500)
+            if not any(a < ub and b > ua for ua, ub in used):
+                parts.append(text[a:b])
+                used.append((a, b))
+            start = i + len(k)
+            if sum(len(x) for x in parts) > 11000:
+                break
+    if not parts and text:
+        parts.append(text[:1500])
+    return "\n".join(parts)[:60000]
+results = []
+for t in tasks[:8]:
+    if not isinstance(t, dict):
+        continue
+    nonce = str(t.get("nonce", ""))[:64]
+    if not nonce or nonce in seen:
+        continue
+    seen.add(nonce)
+    pages = []
+    for u in (t.get("urls") or [])[:4]:
+        u = str(u)[:600]
+        if not public_url(u):
+            continue
+        status, text = 0, ""
+        try:
+            req = urllib.request.Request(u, headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
+            with opener.open(req, timeout=8) as r:
+                status = int(r.status or 0)
+                text = r.read(512 * 1024).decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            status = int(e.code or 0)
+            try:
+                text = e.read(512 * 1024).decode("utf-8", "replace")
+            except Exception:
+                text = ""
+        except Exception:
+            status, text = 0, ""
+        pages.append({"url": u, "status": status, "text": text[:60000] if t.get("kind") == "fetch" else snippet(text, t.get("name", ""))})
+    if pages:
+        results.append({"nonce": nonce, "plan_id": str(t.get("plan_id", ""))[:64], "pages": pages})
+try:
+    with open(state_file, "w") as f:
+        f.write(" ".join(sorted(seen)[-64:]))
+except Exception:
+    pass
+if results:
+    out = os.environ.get("PROBE_OUT", "")
+    tmp = out + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(results, f)
+    os.replace(tmp, out)
+PYEOF2
 }
 
 check_update() {
