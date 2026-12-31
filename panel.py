@@ -36,7 +36,7 @@ UPDATER_PATH = os.path.join(BASE, "updater.sh")
 UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
 
 # 版本号单一出处（定版号待父级统一通知后改这一处 + README/setup 菜单）
-PANEL_VERSION = "v20261231.10"
+PANEL_VERSION = "v20261231.11"
 
 LOCK = threading.Lock()
 STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
@@ -69,6 +69,22 @@ def quota_bytes(srv):
         return float(srv.get("quota_gb", 0) or 0) * GIB
     except (TypeError, ValueError):
         return 0
+
+
+def spec_total_bytes(srv, kind, measured):
+    """规格总量（开机输入）：填了总量按填的显示（磁盘 100 显示 100.00 GB、
+    内存 12 显示 12.00 GB），已用按实际；留空/0 按实测总量。字节按各自
+    显示口径换算（内存前端 fmtBytes 1000 进制、磁盘 fmtTraffic 1024 进制）。"""
+    try:
+        spec = float((srv or {}).get("spec_mem_gb" if kind == "mem" else "spec_disk_gb", 0) or 0)
+    except (TypeError, ValueError):
+        spec = 0
+    if spec <= 0:
+        try:
+            return float(measured or 0)
+        except (TypeError, ValueError):
+            return 0
+    return spec * (1000 ** 3 if kind == "mem" else GIB)
 
 # Same account, several machines: typed ID is the ACCOUNT id, identical for
 # every machine (e.g. Oracle x N), told apart by name; internal key differs
@@ -666,8 +682,8 @@ def history_api(cfg, server_id, range_key):
         resources[_k] = {"evening": _round2(_e), "daytime": _round2(_d),
                          "day": _round2(_day), "peak": _round2(_peak)}
     _cur = STATE.get(server_id, {}).get("payload", {})
-    resources["mem"].update(used=_cur.get("mem_used", 0), total=_cur.get("mem_total", 0))
-    resources["disk"].update(used=_cur.get("disk_used", 0), total=_cur.get("disk_total", 0))
+    resources["mem"].update(used=_cur.get("mem_used", 0), total=spec_total_bytes(srv, "mem", _cur.get("mem_total", 0)))
+    resources["disk"].update(used=_cur.get("disk_used", 0), total=spec_total_bytes(srv, "disk", _cur.get("disk_total", 0)))
     stats = {
         "online_pct": _round2(online_pct),
         "cpu_avg": _round2(row[2]),
@@ -713,8 +729,8 @@ def compare_api(cfg, metric, range_key):
             resources[_k] = {"evening": _round2(_e), "daytime": _round2(_d),
                              "day": _round2(_day), "peak": _round2(_peak)}
         _cur = STATE.get(srv["id"], {}).get("payload", {})
-        resources["mem"].update(used=_cur.get("mem_used", 0), total=_cur.get("mem_total", 0))
-        resources["disk"].update(used=_cur.get("disk_used", 0), total=_cur.get("disk_total", 0))
+        resources["mem"].update(used=_cur.get("mem_used", 0), total=spec_total_bytes(srv, "mem", _cur.get("mem_total", 0)))
+        resources["disk"].update(used=_cur.get("disk_used", 0), total=spec_total_bytes(srv, "disk", _cur.get("disk_total", 0)))
         _geo = geo_view(srv)
         servers.append({
             "resources": resources,
@@ -3463,9 +3479,9 @@ def server_view(srv, now, idx=0):
         "cores": p.get("cores", 0),
         "cpu_pct": p.get("cpu_pct", 0),
         "mem_used": p.get("mem_used", 0),
-        "mem_total": p.get("mem_total", 0),
+        "mem_total": spec_total_bytes(srv, "mem", p.get("mem_total", 0)),
         "disk_used": p.get("disk_used", 0),
-        "disk_total": p.get("disk_total", 0),
+        "disk_total": spec_total_bytes(srv, "disk", p.get("disk_total", 0)),
         "rx_speed": st.get("rx_speed", 0.0),
         "tx_speed": st.get("tx_speed", 0.0),
         "load1": p.get("load1", 0),
@@ -7089,6 +7105,27 @@ def throttle_status(server_id=""):
             ins["pct"], {"none": "不限速", "limit": "限速中", "cutoff": "保底断流"}.get(ins["mode"], ins["mode"])))
 
 
+def set_spec(server_id, mem_gb, disk_gb):
+    """规格总量（开机输入）：内存/磁盘 GB，0 = 按实测总量显示。"""
+    try:
+        mem_val = min(100000.0, max(0.0, float(mem_gb)))
+        disk_val = min(1000000.0, max(0.0, float(disk_gb)))
+    except (TypeError, ValueError):
+        print("规格要填不小于 0 的数字（0 = 按实测），如 set-spec Oracle 12 100")
+        return
+    cfg = load_config()
+    for s in cfg.get("servers", []):
+        if s.get("id") == server_id:
+            s["spec_mem_gb"] = int(mem_val) if mem_val == int(mem_val) else mem_val
+            s["spec_disk_gb"] = int(disk_val) if disk_val == int(disk_val) else disk_val
+            save_config(cfg)
+            print("已设置规格总量：%s 内存 %s GB、磁盘 %s GB（0 = 按实测；总量按填的显示，已用按实际）"
+                  % (server_id, s["spec_mem_gb"], s["spec_disk_gb"]))
+            return
+    print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+    list_servers()
+
+
 def set_name(server_id, name):
     name = (name or "").strip()
     # 名称可清空：首页只显示服务商（同步 CF 版 v20261221.11）
@@ -7674,6 +7711,9 @@ def main():
         return
     if len(sys.argv) >= 4 and sys.argv[1] == "set-id":
         set_id(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 5 and sys.argv[1] == "set-spec":
+        set_spec(sys.argv[2], sys.argv[3], sys.argv[4])
         return
     if len(sys.argv) >= 4 and sys.argv[1] == "set-name":
         set_name(sys.argv[2], " ".join(sys.argv[3:]))
