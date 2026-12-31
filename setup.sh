@@ -114,7 +114,7 @@ UPDATER_PATH = os.path.join(BASE, "updater.sh")
 UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
 
 # 版本号单一出处（定版号待父级统一通知后改这一处 + README/setup 菜单）
-PANEL_VERSION = "v20261231.12"
+PANEL_VERSION = "v20261231.13"
 
 LOCK = threading.Lock()
 STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
@@ -4337,6 +4337,14 @@ function setHomeViewMode(m) {
   if (typeof editMode !== "undefined" && editMode) setEdit(false);
   if (lastRenderArgs) render(lastRenderArgs[0], lastRenderArgs[1], lastRenderArgs[2]);
 }
+function orderedCarrierPings(pings) {
+  var order = { "电信": 0, "联通": 1, "移动": 2 };
+  return (pings || []).map(function (p, i) { return [p, i]; }).sort(function (a, b) {
+    var ra = order[a[0].label] === undefined ? 3 : order[a[0].label];
+    var rb = order[b[0].label] === undefined ? 3 : order[b[0].label];
+    return ra - rb || a[1] - b[1];
+  }).map(function (x) { return x[0]; });
+}
 function ipBadgeHtml(s) {
   var ip4 = s.ip4 || "", ip6 = s.ip6 || "";
   if (!ip4 && !ip6 && s.ip) { if (String(s.ip).indexOf(":") >= 0) ip6 = s.ip; else ip4 = s.ip; }
@@ -4373,13 +4381,14 @@ function render(servers, labels, groups) {
     const diskPct = s.disk_total ? s.disk_used / s.disk_total * 100 : 0;
     const modeName = { tx: "仅出站 (Tx)", rx: "仅入站 (Rx)", both: "双向", max: "双向取大" }[s.monthly.mode] || s.monthly.mode;
     const tags = s.tags.map(t => '<span class="tag">' + esc(t) + '</span>').join("");
-    const pills = (s.pings || []).map(function (p) {
+    const orderedPings = orderedCarrierPings(s.pings);
+    const pills = orderedPings.map(function (p) {
       if (p.ms === null || p.ms === undefined) return '<span class="pill none">' + esc(p.label) + ' 超时</span>';
       const cls = p.ms < 150 ? "good" : (p.ms < 280 ? "mid" : "bad");
       return '<span class="pill ' + cls + '">' + esc(p.label) + ' ' + Math.round(p.ms) + 'ms</span>';
     }).join("");
     const hasLoss = (s.pings || []).some(function (p) { return p.loss !== null && p.loss !== undefined; });
-    const lossRow = (s.pings || []).map(function (p) {
+    const lossRow = orderedPings.map(function (p) {
       if (p.loss === null || p.loss === undefined) return '<span class="lpill none">' + esc(p.label) + ' —</span>';
       const cls = p.loss <= 0 ? "ok" : (p.loss <= 5 ? "mid" : "bad");
       return '<span class="lpill ' + cls + '">' + esc(p.label) + ' ' + Math.round(p.loss) + '%</span>';
