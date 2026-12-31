@@ -114,7 +114,7 @@ UPDATER_PATH = os.path.join(BASE, "updater.sh")
 UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
 
 # 版本号单一出处（定版号待父级统一通知后改这一处 + README/setup 菜单）
-PANEL_VERSION = "v20261230.36"
+PANEL_VERSION = "v20261231.9"
 
 LOCK = threading.Lock()
 STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
@@ -147,6 +147,41 @@ def quota_bytes(srv):
         return float(srv.get("quota_gb", 0) or 0) * GIB
     except (TypeError, ValueError):
         return 0
+
+# Same account, several machines: typed ID is the ACCOUNT id, identical for
+# every machine (e.g. Oracle x N), told apart by name; internal key differs
+# (hidden). Monthly quota shared per account (pool = largest quota set).
+def account_id_of(srv):
+    return str((srv or {}).get("account_id") or (srv or {}).get("id") or "")
+
+
+def unique_internal_id(base, servers):
+    taken = {str(x.get("id", "")).lower() for x in servers}
+    if base.lower() not in taken:
+        return base
+    n = 2
+    while ("%s-%d" % (base, n)).lower() in taken:
+        n += 1
+    return "%s-%d" % (base, n)
+
+
+def unique_machine_name(name, servers):
+    taken = {str(x.get("name") or "").strip() for x in servers if str(x.get("name") or "").strip()}
+    nm = str(name or "").strip()
+    if not nm or nm not in taken:
+        return nm
+    m = re.match(r"^(.*?)(\d+)$", nm)
+    if m:
+        n = int(m.group(2))
+        while True:
+            n += 1
+            cand = m.group(1) + str(n).zfill(len(m.group(2)))
+            if cand not in taken:
+                return cand
+    n = 2
+    while nm + str(n).zfill(2) in taken:
+        n += 1
+    return nm + str(n).zfill(2)
 
 
 # 首页「按种类」分组（同步 CF 版 v20261229.9-.12）：分组名可改（空 = 默认），
@@ -884,17 +919,20 @@ def check_alerts(cfg):
     for srv in cfg.get("servers", []):
         sid = srv["id"]
         name = server_display_name(srv)
-        # 流量阈值：每个阈值每个周期只发一次
-        quota = quota_bytes(srv)
-        if quota > 0:
+        # 流量阈值：同账号多台合并算共用额度，只在第一台上判定发一次
+        siblings = [x for x in cfg.get("servers", []) if account_id_of(x).lower() == account_id_of(srv).lower()]
+        quota = max([quota_bytes(x) for x in siblings] or [0])
+        if quota > 0 and siblings and siblings[0]["id"] == sid:
             pkey = period_key(srv, now)
-            mrx, mtx = db_get_monthly(sid, pkey)
-            used = monthly_used(srv, pkey, mrx, mtx)
+            used = 0
+            for x in siblings:
+                mrx, mtx = db_get_monthly(x["id"], period_key(x, now))
+                used += monthly_used(x, period_key(x, now), mrx, mtx)
             pct = used / quota * 100
             for th in thresholds:
-                key = "traffic:%s:%s:%s" % (sid, pkey, th)
+                key = ("traffic:account:%s:%s:%s" % (account_id_of(srv).lower(), pkey, th)) if len(siblings) > 1 else ("traffic:%s:%s:%s" % (sid, pkey, th))
                 if pct >= float(th) and not alert_sent(key):
-                    msg = "⚠️ 流量告警：%s 本周期已用 %.1f%%（%s / %s），达到 %s%% 阈值" % (name, pct, fmt_traffic_gb(used), fmt_traffic_gb(quota), th)
+                    msg = ("⚠️ 流量告警：账号 %s（%d 台共用）本周期已用 %.1f%%（%s / %s），达到 %s%% 阈值" % (account_id_of(srv), len(siblings), pct, fmt_traffic_gb(used), fmt_traffic_gb(quota), th)) if len(siblings) > 1 else ("⚠️ 流量告警：%s 本周期已用 %.1f%%（%s / %s），达到 %s%% 阈值" % (name, pct, fmt_traffic_gb(used), fmt_traffic_gb(quota), th))
                     notify(cfg, msg)
                     mark_alert(key)
                     db_add_event(sid, "traffic", msg)
@@ -3143,7 +3181,7 @@ _CITY_ZH = {
     "san diego": "圣迭戈", "irvine": "尔湾", "tustin": "塔斯廷",
     "tokyo": "东京", "osaka": "大阪", "seoul": "首尔", "singapore": "新加坡",
     "hong kong": "香港", "taipei": "台北", "sydney": "悉尼", "melbourne": "墨尔本",
-    "london": "伦敦", "frankfurt": "法兰克福", "amsterdam": "阿姆斯特丹",
+    "london": "伦敦", "slough": "斯劳", "newport": "纽波特", "frankfurt": "法兰克福", "amsterdam": "阿姆斯特丹",
     "paris": "巴黎", "zurich": "苏黎世", "stockholm": "斯德哥尔摩",
     "toronto": "多伦多", "montreal": "蒙特利尔", "vancouver": "温哥华",
     "mumbai": "孟买", "delhi": "德里", "bangalore": "班加罗尔",
@@ -3191,6 +3229,23 @@ def clean_ip(v):
 def clean_geo_text(v, maxlen=48):
     return re.sub(r"\s+", " ", re.sub(r"[<>&\"'`\\]", "", str(v or ""))).strip()[:maxlen]
 
+# 国家代码大小写不敏感；uk 是英国常用写法但国旗/ISO 代码是 gb
+# （flagcdn 没有 uk.png，填 uk 国旗显示破图 ?）。常见别名/三字母/中文名
+# 保存和显示时都规范成两位代码，存量 uk 也自动变 gb。
+_COUNTRY_ALIASES = {
+    "uk": "gb", "gbr": "gb", "eng": "gb", "英国": "gb", "英格兰": "gb", "大不列颠": "gb",
+    "usa": "us", "美国": "us", "chn": "cn", "中国": "cn", "hkg": "hk", "香港": "hk",
+    "twn": "tw", "台湾": "tw", "jpn": "jp", "日本": "jp", "kor": "kr", "韩国": "kr",
+    "sgp": "sg", "新加坡": "sg", "deu": "de", "德国": "de", "fra": "fr", "法国": "fr",
+    "nld": "nl", "荷兰": "nl", "can": "ca", "加拿大": "ca", "aus": "au", "澳大利亚": "au",
+    "ind": "in", "印度": "in", "tp": "tl",
+}
+def normalize_country_code(v):
+    c = str(v or "").strip().lower()
+    if c in _COUNTRY_ALIASES:
+        return _COUNTRY_ALIASES[c]
+    return c if re.fullmatch(r"[a-z]{2}", c) else ""
+
 def normalize_provider(org, isp=""):
     both = clean_geo_text("%s %s" % (org or "", isp or ""), 120)
     for pat, name in _PROVIDER_ALIASES:
@@ -3211,17 +3266,58 @@ def city_zh(city_en, zh_raw=""):
     zh = clean_geo_text(zh_raw, 32)
     if zh and re.search(r"[\u3400-\u9fff]", zh):
         return zh
-    return _CITY_ZH.get(str(city_en or "").strip().lower(), "") or zh
+    # 查不到中文就用已知城市表，没有就留空；绝不把英文城市 echo 进
+    # 中文字段（那会让卡片看起来像中文城市被"翻译"成了英文）。
+    return _CITY_ZH.get(str(city_en or "").strip().lower(), "")
+
+_CITY_EN = {}
+for _en, _zh in _CITY_ZH.items():
+    _CITY_EN.setdefault(_zh, _en.title())
+def city_en(city_zh_name):
+    """手填中文城市配英文名（伦敦->London），地区胶囊中英并显。"""
+    zh = clean_geo_text(city_zh_name, 32)
+    if zh in _CITY_EN:
+        return _CITY_EN[zh]
+    bare = re.sub(r"(市|地区|区)$", "", zh)
+    if bare in _CITY_EN:
+        return _CITY_EN[bare]
+    best = ""
+    for name in _CITY_EN:
+        if len(name) >= 2 and name in zh and len(name) > len(best):
+            best = name
+    return _CITY_EN.get(best, "")
 
 def geo_view(srv):
     g = srv.get("ip_geo") if isinstance((srv or {}).get("ip_geo"), dict) else {}
+    manual_zh = clean_geo_text(srv.get("region_zh_manual"), 32)
+    manual_en = clean_geo_text(srv.get("region_en_manual"), 48)
+    # 旧缓存 city_zh 可能是英文（如 Slough），重新推导成中文（斯劳）。
+    auto_zh = city_zh(g.get("city_en"), g.get("city_zh"))
+    auto_en = clean_geo_text(g.get("city_en"), 48)
+    # 地区胶囊中英并显（伦敦/London）：手填中文原样显示，已知城市自动
+    # 配英文名（伦敦->London，不被自动查到的 Slough 顶掉）；手填英文
+    # 配中文名；只有一种就只显一种。
+    # 城市只填在名称（伦敦）或填错栏时也配中英（同步 CF .7 根因修）
+    zh_in, en_in = manual_zh, manual_en
+    if re.search(r"[\u3400-\u9fff]", en_in) and city_en(en_in):
+        zh_in = zh_in or en_in; en_in = city_en(en_in)
+    if zh_in and not re.search(r"[\u3400-\u9fff]", zh_in) and city_zh(zh_in, ""):
+        en_in = en_in if en_in and not re.search(r"[\u3400-\u9fff]", en_in) else zh_in
+        zh_in = city_zh(zh_in, "")
+    name_city = ""
+    if not zh_in and not en_in:
+        nm = clean_geo_text(srv.get("name"), 48)
+        for z in _CITY_EN:
+            if len(z) >= 2 and z in nm and len(z) > len(name_city): name_city = z
+    region_zh = zh_in or name_city or (city_zh(en_in, "") if en_in else auto_zh)
+    region_en = (city_en(zh_in) if zh_in else "") or (_CITY_EN.get(name_city, "") if name_city else "") or en_in or auto_en
     return {
         "provider": clean_geo_text(srv.get("provider_manual"), 32) or normalize_provider(g.get("provider", "")),
-        "region_zh": clean_geo_text(srv.get("region_zh_manual"), 32) or clean_geo_text(g.get("city_zh"), 32),
-        "region_en": clean_geo_text(srv.get("region_en_manual"), 48) or clean_geo_text(g.get("city_en"), 48),
+        "region_zh": region_zh,
+        "region_en": region_en,
         "provider_auto": normalize_provider(g.get("provider", "")),
-        "region_zh_auto": clean_geo_text(g.get("city_zh"), 32),
-        "region_en_auto": clean_geo_text(g.get("city_en"), 48),
+        "region_zh_auto": auto_zh,
+        "region_en_auto": auto_en,
     }
 
 def server_display_name(srv):
@@ -3259,7 +3355,7 @@ def _geo_result(ip, org, isp, city, country, zh_raw=""):
     city_en = clean_geo_text(city, 48)
     zh = city_zh(city_en, zh_raw)
     provider = normalize_provider(org, isp)
-    cc = str(country or "").lower() if re.fullmatch(r"[a-zA-Z]{2}", str(country or "")) else ""
+    cc = normalize_country_code(country)
     if not provider and not city_en and not zh:
         return None
     return {"ip": ip, "provider": provider, "city_zh": zh, "city_en": city_en,
@@ -3348,8 +3444,11 @@ def sync_ip_geo(cfg, now_sec=None):
         srv["ip_geo"] = dict(geo, checked_at=now_sec) if geo else {
             "ip": ip, "provider": "", "city_zh": "", "city_en": "",
             "country": "", "ok": False, "checked_at": now_sec}
-        if geo and geo.get("country") and not srv.get("country"):
-            srv["country"] = geo["country"]
+        _stored_cc = normalize_country_code(srv.get("country"))
+        if _stored_cc and _stored_cc != srv.get("country"):
+            srv["country"] = _stored_cc
+        elif geo and geo.get("country") and not srv.get("country"):
+            srv["country"] = normalize_country_code(geo["country"])
         changed = True
     if changed:
         try: save_config(cfg)
@@ -3367,6 +3466,23 @@ def sync_ip_geo_async(cfg):
         except Exception: pass
         finally: _GEO_SYNCING["on"] = False
     threading.Thread(target=job, daemon=True).start()
+
+
+def _pool_account_monthly(views):
+    groups = {}
+    for v in views:
+        groups.setdefault(str(v.get("account_id") or v["id"]).lower(), []).append(v)
+    for g in groups.values():
+        if len(g) < 2:
+            continue
+        total = sum(float(v["monthly"]["used"]) for v in g)
+        pool = max(float(v["monthly"]["quota"]) for v in g)
+        for v in g:
+            v["monthly"]["account_count"] = len(g)
+            v["monthly"]["account_used"] = total
+            v["monthly"]["account_quota"] = pool
+            v["monthly"]["account_pct"] = (total / pool * 100) if pool > 0 else 0.0
+    return views
 
 
 def server_view(srv, now, idx=0):
@@ -3405,12 +3521,12 @@ def server_view(srv, now, idx=0):
         except ValueError:
             exp_days = None
     return {
-        "id": srv["id"],
+        "id": srv["id"], "account_id": account_id_of(srv),
         "name": str(srv.get("name") or "").strip(),
         "display_name": server_display_name(srv),
         "color": server_color(idx),
         "flag": srv.get("flag", ""),
-        "country": srv.get("country", ""),
+        "country": normalize_country_code(srv.get("country")) or normalize_country_code((srv.get("ip_geo") or {}).get("country") if isinstance(srv.get("ip_geo"), dict) else ""),
         "tags": srv.get("tags", []),
         "online": online,
         "last_ts": last_ts,
@@ -3491,8 +3607,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .dot.off { background: #c3ccd4; }
   .head { flex-wrap: wrap; }
   .name { font-size: 16px; font-weight: 700; color: #1f2937; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; max-width: 100%; }
-  .regionbadge { margin-left: auto; margin-right: auto; flex: none; display: inline-flex; flex-direction: column; align-items: center; text-align: center; line-height: 1.2; padding: 2px 8px; color: #2f6fb2; background: #eaf2fb; border-color: #d3e4f5; white-space: nowrap; }
-  .head:has(.regionbadge) .uptime { margin-left: 0; }
+  .regionbadge { margin-left: auto; margin-right: 0; flex: none; display: inline-flex; flex-direction: column; align-items: center; text-align: center; line-height: 1.2; padding: 2px 8px; color: #2f6fb2; background: #eaf2fb; border-color: #d3e4f5; white-space: nowrap; }
+  .osline .uptime { margin-left: auto; flex: none; }
   .regionbadge .rzh { font-size: 11.5px; }
   .regionbadge .ren { font-size: 10px; opacity: .85; }
   .uptime { margin-left: auto; font-size: 12px; color: #66788c; background: #f2f5f8; border-radius: 6px; padding: 2px 7px; white-space: nowrap; }
@@ -3508,7 +3624,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .bar i.bad { background: linear-gradient(90deg, #dd5f4e, #c93a2a); }
   .spark { margin-top: 10px; border-top: 1px dashed #e3eaf0; border-bottom: 1px dashed #e3eaf0; padding: 4px 0 0; }
   .net { display: flex; gap: 14px; font-size: 12.5px; color: #54687c; margin-top: 8px; flex-wrap: wrap; }
-  .net b { color: #2b3440; font-weight: 600; }
+  .net b { color: #2b3440; font-weight: 600; }\n  .net .netip { flex: 1 1 auto; white-space: nowrap; text-align: center; }
   .month { display: flex; justify-content: space-between; font-size: 12.5px; color: #54687c; margin-top: 7px; }
   .month b { color: #2b3440; font-weight: 600; }
   .pings { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
@@ -4187,7 +4303,7 @@ function ipBadgeHtml(s) {
   if (!ip) return "";
   var badge = ip4 && ip6 ? '<span class="ipbadge dual" title="IPv4 ' + esc(ip4) + ' · IPv6 ' + esc(ip6) + '">双栈</span>'
     : ip6 ? '<span class="ipbadge v6">IPv6</span>' : '<span class="ipbadge v4">IPv4</span>';
-  return '<span>IP <b>' + esc(ip) + '</b> ' + badge + '</span>';
+  return '<span class="netip">IP <b>' + esc(ip) + '</b> ' + badge + '</span>';
 }
 function countCapHtml(total, online) {
   var off = total - online;
@@ -4237,18 +4353,18 @@ function render(servers, labels, groups) {
     else if (s.expire_days <= 7) expTag = '<span class="tag warn">剩 ' + s.expire_days + ' 天到期</span>';
     else expTag = '<span class="tag">剩 ' + s.expire_days + ' 天到期</span>';
     const daysTag = s.server_type === "oracle" ? (s.alive_days ? '<span class="tag">存活 ' + s.alive_days + ' 天</span>' : "") : (s.online_sec !== null && s.online_sec !== undefined ? '<span class="tag">在线 ' + (s.online_days >= 1 ? s.online_days + ' 天' : (s.online_sec >= 3600 ? Math.floor(s.online_sec / 3600) + ' 小时' : Math.max(1, Math.floor(s.online_sec / 60)) + ' 分钟')) + '</span>' : "");
-    const oracleBadge = s.server_type === "oracle" ? '<span title="Oracle" style="display:inline-flex;align-items:center;flex:none;line-height:1"><img src="data:image/png;base64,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" alt="ORACLE" width="34" height="34" style="display:block"></span>' : "";
     const archBadge = s.server_type === "oracle" ? ((s.arch === "arm64" || s.arch === "aarch64") ? '<span class="tag" style="flex:none">ARM</span>' : ((s.arch === "x86_64" || s.arch === "amd64") ? '<span class="tag" style="flex:none">AMD</span>' : "")) : "";
     const providerPrefix = s.provider && String(s.name || "").toLowerCase().indexOf(String(s.provider).toLowerCase()) < 0 ? '<span style="color:' + (s.provider === "Oracle" ? "#c74634" : "inherit") + '">' + esc(s.provider) + '</span> ' : "";
     const regionParts = [s.region_zh, s.region_en].filter(Boolean).filter(function (x, i, a) { return a.indexOf(x) === i; });
     const regionBadge = regionParts.length ? '<span class="tag regionbadge">' + regionParts.map(function (x, i) { return '<span class="' + (i === 0 ? "rzh" : "ren") + '">' + esc(x) + '</span>'; }).join("") + '</span>' : "";
-    const flagHtml = s.flag ? s.flag : (s.country && /^[a-z]{2}$/.test(s.country) ? "<img class=flagimg src=https://flagcdn.com/w80/" + s.country + ".png alt=" + s.country.toUpperCase() + ">" : "🖥️");
+    const flagCc = String(s.country || "").trim().toLowerCase() === "uk" ? "gb" : String(s.country || "").trim().toLowerCase();
+    const flagHtml = s.flag ? s.flag : (/^[a-z]{2}$/.test(flagCc) ? "<img class=flagimg src=https://flagcdn.com/w80/" + flagCc + ".png alt=" + flagCc.toUpperCase() + " onerror=\"this.outerHTML='🖥️'\">" : "🖥️");
     const av = [s.arch, s.virt].filter(Boolean).join(" · ");
     const avHtml = av ? '<span class="archvirt"' + (s.os ? "" : ' style="margin-left:0"') + '>' + esc(av) + '</span>' : "";
     return '<div class="card" data-id="' + s.id + '" data-group="' + esc(gk || "") + '">' +
       '<div class="head"><span class="flag">' + flagHtml + '</span><span class="dot' + (s.online ? "" : " off") + '"></span>' +
-      '<span class="name">' + providerPrefix + esc(s.name || (s.provider ? "" : s.id)) + '</span>' + oracleBadge + archBadge + regionBadge + '<span class="uptime">⏱ ' + fmtUptime(s.uptime_sec) + '</span><span class="grip">⋮⋮</span></div>' +
-      ((s.os || av) ? '<div class="osline">' + osIcon(s.os) + esc(s.os) + avHtml + '</div>' : "") +
+      '<span class="name">' + providerPrefix + esc(s.name || (s.provider ? "" : s.id)) + '</span>' + archBadge + regionBadge + '<span class="grip">⋮⋮</span></div>' +
+      '<div class="osline">' + ((s.os || av) ? osIcon(s.os) + esc(s.os) + avHtml : "") + '<span class="uptime">⏱ ' + fmtUptime(s.uptime_sec) + '</span></div>' +
       ((tags || expTag || daysTag) ? '<div class="tags">' + tags + expTag + daysTag + '</div>' : "") +
       '<div class="row"><div class="lab"><span><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" style=\"vertical-align:-2px;margin-right:4px\"><g fill=\"#cea83c\"><rect x=\"5.9\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"0\" width=\"2.6\" height=\"3.8\"/><rect x=\"5.9\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"10.7\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"15.5\" y=\"20.2\" width=\"2.6\" height=\"3.8\"/><rect x=\"0\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"0\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"5.9\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"10.7\" width=\"3.8\" height=\"2.6\"/><rect x=\"20.2\" y=\"15.5\" width=\"3.8\" height=\"2.6\"/></g><rect x=\"3.8\" y=\"3.8\" width=\"16.4\" height=\"16.4\" rx=\"2\" fill=\"#333e4d\"/><rect x=\"5.4\" y=\"5.4\" width=\"13.2\" height=\"1.8\" fill=\"#606f84\"/><rect x=\"7.8\" y=\"7.8\" width=\"8.4\" height=\"8.4\" fill=\"#70829a\"/><rect x=\"10\" y=\"10\" width=\"4\" height=\"4\" fill=\"#26313f\"/></svg>CPU (' + s.cores + 'C) ' + (esc(s.cpu_model || "")) + '</span><b>' + Number(s.cpu_pct).toFixed(1) + '%</b></div>' +
       '<div class="bar"><i class="' + barClass(s.cpu_pct) + '" style="width:' + Math.min(100, s.cpu_pct) + '%"></i></div></div>' +
@@ -4261,6 +4377,7 @@ function render(servers, labels, groups) {
       ipBadgeHtml(s) +
       '<span style="margin-left:auto">Load <b>' + Number(s.load1).toFixed(2) + '</b> · TCP <b>' + s.tcp + '</b></span></div>' +
       '<div class="month"><span>月流量（' + modeName + '）</span><span><b' + (s.monthly.pct >= 80 ? ' style=\"color:#dd3a2e\"' : '') + '>' + fmtTraffic(s.monthly.used) + ' / ' + fmtTraffic(s.monthly.quota) + ' (' + s.monthly.pct.toFixed(1) + '%)</b> · ' + s.monthly.days_left + ' 天后重置' + (s.monthly.period_tz === 'utc' ? '（UTC）' : '') + '</span></div>' +
+      (s.monthly.account_count > 1 ? '<div class="month"><span>账号共用（' + s.monthly.account_count + ' 台合计）</span><span><b' + (s.monthly.account_pct >= 80 ? ' style="color:#dd3a2e"' : '') + '>' + fmtTraffic(s.monthly.account_used) + ' / ' + fmtTraffic(s.monthly.account_quota) + ' (' + s.monthly.account_pct.toFixed(1) + '%)</b></span></div>' : '') +
       throttleBar(s) +
       (pills ? '<div class="pings"><span class="lab">延迟</span>' + pills + '</div>' : "") +
       (hasLoss ? '<div class="lossrow"><span class="lab">丢包</span>' + lossRow + '</div>' : "") +
@@ -6100,7 +6217,7 @@ class Handler(BaseHTTPRequestHandler):
             sync_ip_geo_async(self.cfg)
             rcfg = restock_cfg(self.cfg, persist=True)
             data = {"version": PANEL_VERSION,
-                    "servers": [server_view(s, now, i) for i, s in enumerate(self.cfg.get("servers", []))],
+                    "servers": _pool_account_monthly([server_view(s, now, i) for i, s in enumerate(self.cfg.get("servers", []))]),
                     "group_labels": group_labels_of(self.cfg),
                     "home_groups": home_groups_of(self.cfg),
                     "monitor": {"paused": monitor_paused(self.cfg)},
@@ -6758,8 +6875,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(400)
             self.end_headers()
             return
-        cc = str(payload.get("country") or "").strip().lower()
-        if len(cc) == 2 and cc.isalpha() and not srv.get("country"):
+        cc = normalize_country_code(payload.get("country"))
+        _stored_cc = normalize_country_code(srv.get("country"))
+        if _stored_cc and _stored_cc != srv.get("country"):
+            srv["country"] = _stored_cc
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
+        elif cc and not srv.get("country"):
             srv["country"] = cc
             try:
                 save_config(self.cfg)
@@ -6815,9 +6939,7 @@ def add_server(server_id, name, country="", quota_gb="0", net_mode="tx", reset_d
     if (not server_id) or any(not (ch.isascii() and ch.isalnum()) and ch not in "-_" for ch in server_id):
         print("服务器 ID 只能用英文字母、数字、- 和 _（不能有空格或中文），如 oracle、dedirock-la")
         return
-    cc = (country or "").strip().lower()
-    if not (len(cc) == 2 and cc.isalpha()):
-        cc = ""
+    cc = normalize_country_code(country)
     exp = (expire_date or "").strip()
     if exp:
         try:
@@ -6847,13 +6969,17 @@ def add_server(server_id, name, country="", quota_gb="0", net_mode="tx", reset_d
         "dashboard_password": _new_pwd,
         "servers": [],
     }
-    if any(s.get("id") == server_id for s in cfg.get("servers", [])):
-        print("服务器 ID「%s」已经有档案了，不重复建档（原来的档案和 Token 都没动）。"
-              "要把待绑定的 Agent 绑到这台：回主菜单选 4 服务器管理，再选 4 待绑定的 Agent，选「绑到已有服务器」。" % server_id)
-        return
+    # Same ID again = another machine on that account; ID stays, name differs.
+    siblings = [x for x in cfg.get("servers", []) if account_id_of(x).lower() == server_id.lower()]
+    internal_id = unique_internal_id(server_id, cfg.get("servers", []))
+    name = unique_machine_name(name, cfg.get("servers", []))
+    if not name and siblings:
+        name = unique_machine_name("%s %s" % (server_id, str(len(siblings) + 1).zfill(2)), cfg.get("servers", []))
+    if not q and siblings:
+        q = max(quota_bytes(x) for x in siblings) / GIB
     token = secrets.token_urlsafe(24)
     cfg.setdefault("servers", []).append({
-        "id": server_id, "name": name, "token": token,
+        "id": internal_id, "account_id": account_id_of(siblings[0]) if siblings else server_id, "name": name, "token": token,
         "flag": "", "country": cc, "tags": [], "quota_gb": q, "quota_unit": "gib", "reset_day": rd, "net_mode": mode,
         "expire_date": exp, "last_ip": "",
         "period_tz": "utc" if _is_oracle_server({"id": server_id, "name": name}) else "local",
@@ -6864,7 +6990,7 @@ def add_server(server_id, name, country="", quota_gb="0", net_mode="tx", reset_d
         cfg["dashboard_password"] = _hash_password(_new_pwd)
     save_config(cfg)
     mode_cn = {"tx": "仅出站", "both": "双向", "rx": "仅入站", "max": "双向取大"}.get(mode, mode)
-    print("已添加服务器:", server_id, name)
+    print("已添加服务器:", server_id, name, ("（同账号第 %d 台，流量共用额度）" % (len(siblings) + 1)) if siblings else "")
     print("该服务器的 Agent Token:", token, "（只显示这一次，请立即记好；之后可用自动绑定模式，不用再粘贴 Token）")
     print("流量设置: 上限 %s GB | 计费 %s | 每月 %s 号重置%s" % (q, mode_cn, rd, (" | 到期 " + exp) if exp else ""))
     if _new_pwd:
@@ -7043,12 +7169,40 @@ def set_name(server_id, name):
         print("名称太长了（最多 40 个字）")
         return
     cfg = load_config()
+    if name and any(x.get("id") != server_id and str(x.get("name") or "").strip() == name
+                    for x in cfg.get("servers", [])):
+        print("名称「%s」已被另一台服务器使用，换一个名称（如圣何塞02）" % name)
+        return
     for s in cfg.get("servers", []):
         if s.get("id") == server_id:
             old = str(s.get("name") or "").strip()
             s["name"] = name
             save_config(cfg)
             print("已改名：%s 从「%s」改成「%s」（只改了显示名字，id、Token、绑定都不动）" % (server_id, old, name or "（空，只显示服务商）"))
+            return
+    print("找不到 id 为 %s 的服务器，现在有：" % server_id)
+    list_servers()
+
+
+def set_id(server_id, new_id):
+    """后期修改显示 ID（account_id）：内部档案键不动，历史/月流量/Agent
+    绑定都不丢；改成已有账号 ID = 这台并入那个账号共用额度，只改这台。"""
+    new_id = (new_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9\-_]+", new_id):
+        print("服务器 ID 只能用英文字母、数字、- 和 _（不能有空格或中文），如 Oracle、dedirock-la")
+        return
+    cfg = load_config()
+    servers = cfg.get("servers", [])
+    for s in servers:
+        if s.get("id") == server_id:
+            old = account_id_of(s)
+            target = next((x for x in servers if x.get("id") != server_id
+                           and account_id_of(x).lower() == new_id.lower()), None)
+            s["account_id"] = account_id_of(target) if target else new_id
+            save_config(cfg)
+            print("已改 ID：%s 从「%s」改成「%s」（只改这台，历史、月流量、Agent 绑定都不动%s）"
+                  % (s.get("name") or server_id, old, s["account_id"],
+                     "，已并入该账号共用额度" if target else ""))
             return
     print("找不到 id 为 %s 的服务器，现在有：" % server_id)
     list_servers()
@@ -7346,12 +7500,14 @@ def set_created(server_id, date_str):
 
 
 def set_country(server_id, cc):
-    cc = (cc or "").strip().lower()
-    if cc == "clear":
+    raw = (cc or "").strip().lower()
+    if raw == "clear":
         cc = ""
-    elif not (len(cc) == 2 and cc.isalpha()):
-        print("国家代码不对，要两个英文字母（如 us、cn、jp），或用 clear 清除")
-        return
+    else:
+        cc = normalize_country_code(cc)
+        if not cc:
+            print("国家代码不对，要两个英文字母（如 us、cn、jp；英国 uk/gb 都行），或用 clear 清除")
+            return
     cfg = load_config()
     for s in cfg.get("servers", []):
         if s.get("id") == server_id:
@@ -7530,6 +7686,9 @@ def set_region(server_id, zh, en=""):
             else:
                 s["region_zh_manual"] = clean_geo_text(zh, 32)
                 s["region_en_manual"] = clean_geo_text(en, 48)
+                paired = city_en(s["region_zh_manual"])
+                if paired and city_zh(s["region_en_manual"], "") != re.sub(r"(市|地区|区)$", "", s["region_zh_manual"]):
+                    s["region_en_manual"] = paired
             save_config(cfg)
             print("已设置：%s 的地区为 %s %s（clear 恢复按 IP 自动查）" % (
                 server_id, s["region_zh_manual"] or "（自动）", s["region_en_manual"]))
@@ -7585,6 +7744,9 @@ def main():
         return
     if len(sys.argv) >= 3 and sys.argv[1] == "set-title":
         set_title(" ".join(sys.argv[2:]))
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-id":
+        set_id(sys.argv[2], sys.argv[3])
         return
     if len(sys.argv) >= 4 and sys.argv[1] == "set-name":
         set_name(sys.argv[2], " ".join(sys.argv[3:]))
@@ -9173,7 +9335,7 @@ echo "${C_MENU}  6) 设置国家代码（国旗）${C_RST}"
 echo "${C_MENU}  7) 官方已用流量校准（和商家页面对齐）${C_RST}"
 echo "${C_MENU}  8) 设置流量重置日（对齐服务商周期）${C_RST}"
 echo "${C_MENU}  9) 限速设置（流量限速 / 断流保护）${C_RST}"
-echo "${C_MENU}  10) 修改服务器名称${C_RST}"
+echo "${C_MENU}  10) 修改服务器 ID / 名称${C_RST}"
 echo "${C_MENU}  11) 设置存活天数（甲骨文服务器）${C_RST}"
 echo "${C_MENU}  0) 返回主菜单${C_RST}"
 local c=""
@@ -9301,8 +9463,11 @@ echo "${C_MENU}现在面板里的服务器：${C_RST}"
 local sid=""
 sid=$(pick_server)
 test -z "$sid" && return
+local nid=""
+ask "新的服务器 ID（英文/数字/-/_，改成已有 ID 就并入那个账号共用额度，只改这台；直接回车不改 ID）：" nid
+test -n "$nid" && python3 panel.py set-id "$sid" "$nid"
 local nm=""
-ask "新的服务器名称（最多 40 个字，输入 - 清空只显示服务商，直接回车取消）：" nm
+ask "新的服务器名称（最多 40 个字，不能和别的机器重名，输入 - 清空只显示服务商，直接回车不改名称）：" nm
 test -z "$nm" && return
 test "$nm" = "-" && nm=""
 python3 panel.py set-name "$sid" "$nm"
@@ -9577,7 +9742,7 @@ esac
 }
 
 menu() {
-echo "${C_MENU}Vps Panel 一键安装（版本 20261230.36）${C_RST}"
+echo "${C_MENU}Vps Panel 一键安装（版本 20261230.37）${C_RST}"
 echo "${C_MENU}  1) 在本机安装面板（主控）${C_RST}"
 echo "${C_MENU}  2) 给面板添加一台服务器（在面板机上运行）${C_RST}"
 echo "${C_MENU}  3) 在本机安装采集端（Agent）${C_RST}"
