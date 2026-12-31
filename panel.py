@@ -36,7 +36,7 @@ UPDATER_PATH = os.path.join(BASE, "updater.sh")
 UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
 
 # 版本号单一出处（定版号待父级统一通知后改这一处 + README/setup 菜单）
-PANEL_VERSION = "v20261231.11"
+PANEL_VERSION = "v20261231.12"
 
 LOCK = threading.Lock()
 STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
@@ -71,20 +71,41 @@ def quota_bytes(srv):
         return 0
 
 
-def spec_total_bytes(srv, kind, measured):
-    """规格总量（开机输入）：填了总量按填的显示（磁盘 100 显示 100.00 GB、
-    内存 12 显示 12.00 GB），已用按实际；留空/0 按实测总量。字节按各自
-    显示口径换算（内存前端 fmtBytes 1000 进制、磁盘 fmtTraffic 1024 进制）。"""
+def auto_mem_spec_gb(measured):
+    """整机内存规格取整：MemTotal 略小于开机规格（12G 甲骨文 ARM 实测
+    约 12.50 十进制 GB），接近整数 GB 规格就按规格显示，否则不猜。"""
+    try:
+        est = float(measured or 0) / 1000 ** 3 / 1.0417
+    except (TypeError, ValueError):
+        return 0
+    snap = round(est)
+    return snap if 1 <= snap <= 1024 and abs(snap - est) <= 0.25 else 0
+
+
+def spec_total_bytes(srv, kind, measured, device_total=0):
+    """规格总量：手动填的规格优先；没填时磁盘按 Agent 读到的整块磁盘
+    大小显示（100G 卷整盘 100.00 GB，不是 df 的 95.82），内存按整机
+    规格取整（12G 显示 12.00 GB）；都读不到按实测。已用按实际。"""
     try:
         spec = float((srv or {}).get("spec_mem_gb" if kind == "mem" else "spec_disk_gb", 0) or 0)
     except (TypeError, ValueError):
         spec = 0
-    if spec <= 0:
+    try:
+        measured = float(measured or 0)
+    except (TypeError, ValueError):
+        measured = 0
+    if spec > 0:
+        return spec * (1000 ** 3 if kind == "mem" else GIB)
+    if kind == "disk":
         try:
-            return float(measured or 0)
+            dev = float(device_total or 0)
         except (TypeError, ValueError):
-            return 0
-    return spec * (1000 ** 3 if kind == "mem" else GIB)
+            dev = 0
+        if dev > 0 and dev >= measured * 0.9:
+            return dev
+        return measured
+    snap = auto_mem_spec_gb(measured)
+    return snap * 1000 ** 3 if snap else measured
 
 # Same account, several machines: typed ID is the ACCOUNT id, identical for
 # every machine (e.g. Oracle x N), told apart by name; internal key differs
@@ -683,7 +704,7 @@ def history_api(cfg, server_id, range_key):
                          "day": _round2(_day), "peak": _round2(_peak)}
     _cur = STATE.get(server_id, {}).get("payload", {})
     resources["mem"].update(used=_cur.get("mem_used", 0), total=spec_total_bytes(srv, "mem", _cur.get("mem_total", 0)))
-    resources["disk"].update(used=_cur.get("disk_used", 0), total=spec_total_bytes(srv, "disk", _cur.get("disk_total", 0)))
+    resources["disk"].update(used=_cur.get("disk_used", 0), total=spec_total_bytes(srv, "disk", _cur.get("disk_total", 0), _cur.get("disk_device_total", 0)))
     stats = {
         "online_pct": _round2(online_pct),
         "cpu_avg": _round2(row[2]),
@@ -730,7 +751,7 @@ def compare_api(cfg, metric, range_key):
                              "day": _round2(_day), "peak": _round2(_peak)}
         _cur = STATE.get(srv["id"], {}).get("payload", {})
         resources["mem"].update(used=_cur.get("mem_used", 0), total=spec_total_bytes(srv, "mem", _cur.get("mem_total", 0)))
-        resources["disk"].update(used=_cur.get("disk_used", 0), total=spec_total_bytes(srv, "disk", _cur.get("disk_total", 0)))
+        resources["disk"].update(used=_cur.get("disk_used", 0), total=spec_total_bytes(srv, "disk", _cur.get("disk_total", 0), _cur.get("disk_device_total", 0)))
         _geo = geo_view(srv)
         servers.append({
             "resources": resources,
@@ -3481,7 +3502,7 @@ def server_view(srv, now, idx=0):
         "mem_used": p.get("mem_used", 0),
         "mem_total": spec_total_bytes(srv, "mem", p.get("mem_total", 0)),
         "disk_used": p.get("disk_used", 0),
-        "disk_total": spec_total_bytes(srv, "disk", p.get("disk_total", 0)),
+        "disk_total": spec_total_bytes(srv, "disk", p.get("disk_total", 0), p.get("disk_device_total", 0)),
         "rx_speed": st.get("rx_speed", 0.0),
         "tx_speed": st.get("tx_speed", 0.0),
         "load1": p.get("load1", 0),

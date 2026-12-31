@@ -15,6 +15,9 @@ CONF="${VPS_AGENT_CONF:-${CORG_AGENT_CONF:-/opt/vps-agent/agent.conf}}"
 PANEL_URL="${PANEL_URL:-}"
 TOKEN="${TOKEN:-}"
 INTERVAL="${INTERVAL:-60}"
+# 面板监控总开关暂停时，面板回包会让 Agent 长休眠；默认每 5 分钟探一次。
+PAUSED_SLEEP="${PAUSED_SLEEP:-300}"
+NEXT_SLEEP="$INTERVAL"
 AUTO_UPDATE="${AUTO_UPDATE:-1}"
 THROTTLE_STATE="$(dirname "$CONF")/throttle.state"
 THROTTLE_HOLD="$(dirname "$CONF")/throttle.hold"
@@ -33,6 +36,21 @@ fi
 
 json_escape() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# 解析面板暂停指令：{"paused":true,"sleep_sec":300}。只接受 60 秒到
+# 24 小时之间的整数，避免异常回包让 Agent 长时间失联或频繁请求。
+paused_sleep_from_resp() {
+  local resp=$1 sec
+  case "$resp" in
+    *'"paused"'*':'*'true'*|*'"status"'*':'*'"paused"'*) ;;
+    *) printf ''; return;;
+  esac
+  sec=$(printf '%s' "$resp" | sed -n 's/.*"sleep_sec"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+  case "$sec" in ''|*[!0-9]*) sec="$PAUSED_SLEEP";; esac
+  if [ "$sec" -lt 60 ] 2>/dev/null; then sec=60; fi
+  if [ "$sec" -gt 86400 ] 2>/dev/null; then sec=86400; fi
+  printf '%s' "$sec"
 }
 
 country_code() {
@@ -123,11 +141,17 @@ agent_id() {
 }
 
 try_pair() {
-  local aid resp tok
+  local aid resp tok paused_sleep
   aid=$(agent_id)
   resp=$(curl -s -m 10 -X POST -H "Content-Type: application/json" \
     --data "{\"agent_id\":\"$aid\",\"hostname\":\"$(json_escape "$(hostname)")\"}" \
     "$PANEL_URL/api/pair" 2>/dev/null)
+  paused_sleep=$(paused_sleep_from_resp "$resp")
+  if [ -n "$paused_sleep" ]; then
+    NEXT_SLEEP="$paused_sleep"
+    echo "面板监控已暂停，${paused_sleep} 秒后再探一次有没有恢复" >&2
+    return
+  fi
   case "$resp" in
     *'"bound"'*)
       tok=$(printf '%s' "$resp" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
@@ -244,6 +268,33 @@ created_date() {
       m=$(date -u -d "$d" +%s 2>/dev/null) || return
       if [ "$m" -ge 1262304000 ] && [ "$m" -le "$now" ]; then printf '%s' "$d"; fi;;
   esac
+}
+
+disk_device_bytes() {
+  # 根分区所在整块磁盘的大小（开机选的卷大小，如甲骨文 100G 卷整盘就是
+  # 100 GiB；df 只能看到文件系统 95.82 GiB）。从根分区往上找父设备到
+  # 整盘，blockdev/lsblk/sysfs 三路读，读不到返回 0（面板按 df 显示）。
+  local src dev parent size name sectors i
+  src=$(df --output=source / 2>/dev/null | tail -1 | tr -d ' ')
+  case "$src" in /dev/*) ;; *) printf '0'; return;; esac
+  dev=$(readlink -f "$src" 2>/dev/null || printf '%s' "$src")
+  for i in 1 2 3 4 5; do
+    parent=$(lsblk -no PKNAME "$dev" 2>/dev/null | head -1 | tr -d ' ')
+    [ -n "$parent" ] || break
+    dev="/dev/$parent"
+  done
+  size=$(blockdev --getsize64 "$dev" 2>/dev/null | tr -d ' ')
+  case "$size" in ''|*[!0-9]*) size="";; esac
+  if [ -z "$size" ]; then
+    size=$(lsblk -bno SIZE "$dev" 2>/dev/null | head -1 | tr -d ' ')
+    case "$size" in ''|*[!0-9]*) size="";; esac
+  fi
+  if [ -z "$size" ]; then
+    name=$(basename "$dev")
+    sectors=$(cat "/sys/class/block/$name/size" 2>/dev/null | tr -d ' ')
+    case "$sectors" in ''|*[!0-9]*) ;; *) size=$((sectors * 512));; esac
+  fi
+  printf '%s' "${size:-0}"
 }
 
 cpu_pct() {
@@ -593,8 +644,8 @@ collect_and_send() {
     case "$probe_json" in '['*']') ;; *) probe_json="[]";; esac
   fi
   local json
-  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","ip4":"%s","ip6":"%s","os":"%s","arch":"%s","virt":"%s","created":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s","restock_probe_results":%s}' \
-    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$ip4addr" "$ip6addr" "$osname" "$(json_escape "$ARCH_NAME")" "$(json_escape "$VIRT_NAME")" "$(json_escape "$CREATED_DATE")" "$vrx" "$vtx" "$tstate" "$AGENT_SHA" "$probe_json")
+  json=$(printf '{"cpu_model":"%s","cores":%s,"cpu_pct":%s,"mem_used":%s,"mem_total":%s,"disk_used":%s,"disk_total":%s,"disk_device_total":%s,"rx_total":%s,"tx_total":%s,"load1":%s,"tcp":%s,"uptime_sec":%s,"pings":[%s],"tcp_retrans":%s,"country":"%s","ip":"%s","ip4":"%s","ip6":"%s","os":"%s","arch":"%s","virt":"%s","created":"%s","vnstat_rx":%s,"vnstat_tx":%s,"throttle_state":"%s","agent_sha":"%s","restock_probe_results":%s}' \
+    "$model" "$cores" "$pct" "$mem_used" "$mem_total" "${disk_used:-0}" "${disk_total:-0}" "${DISK_DEVICE_BYTES:-0}" "$rx" "$tx" "$load1" "${tcp:-0}" "$up" "$pings_json" "$tretrans_json" "$cc" "$ipaddr" "$ip4addr" "$ip6addr" "$osname" "$(json_escape "$ARCH_NAME")" "$(json_escape "$VIRT_NAME")" "$(json_escape "$CREATED_DATE")" "$vrx" "$vtx" "$tstate" "$AGENT_SHA" "$probe_json")
 
   local resp rc
   local hdrf
@@ -607,6 +658,16 @@ collect_and_send() {
     "$PANEL_URL/api/report" 2>/dev/null)
   rc=$?
   rm -f "$hdrf"
+  local paused_sleep
+  paused_sleep=$(paused_sleep_from_resp "$resp")
+  if [ -n "$paused_sleep" ]; then
+    NEXT_SLEEP="$paused_sleep"
+    echo "面板监控已暂停，${paused_sleep} 秒后再探一次有没有恢复" >&2
+    # 暂停期间不改本机已有限速/断流状态；仍处理 Agent 自动更新，
+    # 这样旧版 Agent 第一次收到暂停指令后也能先升级到支持长休眠的版本。
+    check_update "$resp"
+    return
+  fi
   reconcile_throttle "$resp" "$rc"
   if [ "$rc" = "0" ] && [ "$probe_json" != "[]" ]; then
     rm -f "$PROBE_RESULTS"
@@ -805,6 +866,7 @@ if ! curl -fsSL -m 30 -K "$hdrf" -o "$tmp" "$url" 2>/dev/null; then
 }
 
 ARCH_NAME=$(arch_name)
+DISK_DEVICE_BYTES=$(disk_device_bytes)
 VIRT_NAME=$(virt_name)
 CREATED_DATE=$(created_date)
 
@@ -838,11 +900,12 @@ if [ "${1:-}" = "--once" ]; then
 fi
 
 while true; do
+  NEXT_SLEEP="$INTERVAL"
   if [ -z "$TOKEN" ]; then
     try_pair
   fi
   if [ -n "$TOKEN" ]; then
     collect_and_send
   fi
-  sleep "$INTERVAL"
+  sleep "$NEXT_SLEEP"
 done
