@@ -114,7 +114,7 @@ UPDATER_PATH = os.path.join(BASE, "updater.sh")
 UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
 
 # 版本号单一出处（定版号待父级统一通知后改这一处 + README/setup 菜单）
-PANEL_VERSION = "v20261231.9"
+PANEL_VERSION = "v20261231.10"
 
 LOCK = threading.Lock()
 STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
@@ -818,15 +818,19 @@ def compare_api(cfg, metric, range_key):
 
 # ---------- 告警推送 ----------
 def fmt_gb(n):
+    # 磁盘已用/总量：GiB（1024 进制）显示，标签仍写 GB，申请 100G
+    # 不再显示 102.89 GB（文件系统实际约 95.82 GB）。
     n = float(n)
-    if n < 10 * 1000 * 1000:
-        return "%.1f MB" % (n / (1000 ** 2))
-    return "%.2f GB" % (n / (1000 ** 3))
+    if n < 10 * 1024 * 1024:
+        return "%.1f MB" % (n / (1024 ** 2))
+    if n >= 1024 ** 4:
+        return "%.2f TB" % (n / (1024 ** 4))
+    return "%.2f GB" % (n / (1024 ** 3))
 
 
 def fmt_traffic_gb(n):
     """流量专用格式化：后台 GiB 统计，标签仍写 GB/TB（和商家页面一致）。
-    内存/磁盘仍用 fmt_gb / 前端 fmtBytes，原样不动。"""
+    内存仍用前端 fmtBytes 原样不动；磁盘告警用 fmt_gb、前端用 fmtTraffic，都是 1024 进制。"""
     n = float(n)
     if n < 10 * 1024 * 1024:
         return "%.1f MB" % (n / (1024 ** 2))
@@ -4198,7 +4202,7 @@ function fmtBytes(n, dec) {
 }
 function fmtTraffic(n, dec) {
   /* 流量后台按 GiB（1024 进制）统计，和商家口径一致；显示仍写 GB/TB。
-     内存/磁盘仍用上面的 fmtBytes，原样不动。 */
+     内存仍用上面的 fmtBytes；磁盘已用/总量也用这个 1024 进制显示，标签仍写 GB。 */
   if (n === null || n === undefined) return "-";
   const u = ["B", "KB", "MB", "GB", "TB"];
   let i = 0; n = Number(n);
@@ -4370,7 +4374,7 @@ function render(servers, labels, groups) {
       '<div class="bar"><i class="' + barClass(s.cpu_pct) + '" style="width:' + Math.min(100, s.cpu_pct) + '%"></i></div></div>' +
       '<div class="row"><div class="lab"><span><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 15\" style=\"vertical-align:-2px;margin-right:4px\"><rect x=\"0\" y=\"0\" width=\"24\" height=\"11\" rx=\"1.5\" fill=\"#228b4c\"/><rect x=\"1.5\" y=\"1.5\" width=\"21\" height=\"1.6\" fill=\"#40aa64\"/><g fill=\"#212b37\"><rect x=\"2.2\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/><rect x=\"9.3\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/><rect x=\"16.4\" y=\"3.4\" width=\"5.4\" height=\"5.4\"/></g><g fill=\"#4a5868\"><rect x=\"2.2\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/><rect x=\"9.3\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/><rect x=\"16.4\" y=\"3.4\" width=\"5.4\" height=\"1.4\"/></g><g fill=\"#e3b341\"><rect x=\"2.1\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"6.7\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"15.9\" y=\"11\" width=\"2.2\" height=\"3.6\"/><rect x=\"20.4\" y=\"11\" width=\"2.2\" height=\"3.6\"/></g></svg>内存 ' + fmtBytes(s.mem_used) + '/' + fmtBytes(s.mem_total) + '</span><b>' + memPct.toFixed(1) + '%</b></div>' +
       '<div class="bar"><i class="' + barClass(memPct) + '" style="width:' + memPct + '%"></i></div></div>' +
-      '<div class="row"><div class="lab"><span>💽 磁盘 ' + fmtBytes(s.disk_used) + '/' + fmtBytes(s.disk_total) + '</span><b>' + diskPct.toFixed(1) + '%</b></div>' +
+      '<div class="row"><div class="lab"><span>💽 磁盘 ' + fmtTraffic(s.disk_used) + '/' + fmtTraffic(s.disk_total) + '</span><b>' + diskPct.toFixed(1) + '%</b></div>' +
       '<div class="bar"><i class="' + barClass(diskPct) + '" style="width:' + diskPct + '%"></i></div></div>' +
       '<div class="spark">' + sparkSVG(s.spark) + '</div>' +
       '<div class="net"><span>↓ <b>' + fmtSpeed(s.rx_speed) + '</b></span><span>↑ <b>' + fmtSpeed(s.tx_speed) + '</b></span>' +
@@ -4791,9 +4795,10 @@ function resBar(label, v, color, opacity) {
     '<span class="restrack"><i style="width:' + w + '%;background:' + color + ';opacity:' + opacity + '"></i></span>' +
     '<b class="resval">' + resPct(v) + '</b></div>';
 }
-function resCur(st) {
+function resCur(st, kind) {
   if (!st || !st.total) return "";
-  return ' <span class="rescur">当前 ' + fmtBytes(st.used) + ' / ' + fmtBytes(st.total) + '</span>';
+  var fmt = kind === "disk" ? fmtTraffic : fmtBytes;
+  return ' <span class="rescur">当前 ' + fmt(st.used) + ' / ' + fmt(st.total) + '</span>';
 }
 function resPair(st, color) {
   st = st || {};
@@ -4810,7 +4815,7 @@ function resourceDetailCard(d) {
     '<span class="note">白天 08:00–18:00 / 晚高峰 20:00–23:00</span></div>' +
     items.map(function (it) {
       var st = r[it.k] || {};
-      return '<div class="resgroup"><div class="reshead"><span>' + it.name + resCur(st) + '</span>' +
+      return '<div class="resgroup"><div class="reshead"><span>' + it.name + resCur(st, it.k) + '</span>' +
         '<span class="resmeta">全天平均 ' + resPct(st.day) + ' · 峰值 ' + resPct(st.peak) + '</span></div>' +
         resPair(st, it.color) + '</div>';
     }).join("") + '</div>';
@@ -4825,7 +4830,7 @@ function resourceCompareCard(servers) {
       return '<div class="resgroup"><div class="reshead"><span>' + it.name + '</span></div>' +
         (servers || []).map(function (s) {
           var st = (s.resources || {})[it.k] || {};
-          return '<div class="ressrv"><div class="reshead sub"><span class="nm"><span class="cdot" style="background:' + s.color + '"></span>' + esc(s.name) + resCur(st) + '</span>' +
+          return '<div class="ressrv"><div class="reshead sub"><span class="nm"><span class="cdot" style="background:' + s.color + '"></span>' + esc(s.name) + resCur(st, it.k) + '</span>' +
             '<span class="resmeta">全天平均 ' + resPct(st.day) + ' · 峰值 ' + resPct(st.peak) + '</span></div>' +
             resPair(st, s.color) + '</div>';
         }).join("") + '</div>';
