@@ -36,7 +36,7 @@ UPDATER_PATH = os.path.join(BASE, "updater.sh")
 UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
 
 # 版本号单一出处（定版号待父级统一通知后改这一处 + README/setup 菜单）
-PANEL_VERSION = "v20270101.3"
+PANEL_VERSION = "v20270101.4"
 
 LOCK = threading.Lock()
 STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
@@ -1315,7 +1315,7 @@ def normalize_restock_plan(p):
         "status": status,
         "last_result": p.get("last_result") if p.get("last_result") in ("in", "out", "unknown", "") else "",
         "last_checked_at": _clean_int(p.get("last_checked_at")),
-        # last_fix_at: 只记修复按钮点击。限流不能用 last_checked_at
+        # last_fix_at: 只记修复按钮点击（诊断用，修复无限流）
         # （自动轮会打），否则自动查完首次点修复被误拦几秒后再点。
         "last_fix_at": _clean_int(p.get("last_fix_at")),
         "coupon": _clean_text(p.get("coupon"), 64),
@@ -6586,11 +6586,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not plan["enabled"]:
                     return self._send_json({"ok": False, "error": "这一档开关关着，先打开再修复",
                                             "restock": restock_view(rcfg, now)}, 409)
-                wait = 10 - (now - (plan.get("last_fix_at") or 0))
-                if plan.get("last_fix_at") and wait > 0:
-                    return self._send_json({"ok": False, "wait_sec": wait,
-                        "error": "刚查过，%d 秒后再点修复" % wait,
-                        "restock": restock_view(rcfg, now)}, 429)
+                # No server rate limit on 修复 (Alex 2027-01-01: still
+                # told "7 秒后再点" retrying a still-unknown plan). The
+                # button disables itself while in flight; last_fix_at
+                # is a diagnostic stamp only.
                 plan["last_fix_at"] = now
                 self.cfg["restock"] = rcfg
                 try:
