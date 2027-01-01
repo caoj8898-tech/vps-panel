@@ -114,7 +114,7 @@ UPDATER_PATH = os.path.join(BASE, "updater.sh")
 UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
 
 # 版本号单一出处（定版号待父级统一通知后改这一处 + README/setup 菜单）
-PANEL_VERSION = "v20261231.13"
+PANEL_VERSION = "v20270101.1"
 
 LOCK = threading.Lock()
 STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
@@ -367,8 +367,9 @@ def _is_oracle_server(srv):
 
 
 def _migrate_period_tz(cfg):
-    """一次性迁移（20261215.1）：Oracle 的流量重置周期改按 UTC 计算，对齐官方
-    Always Free 出站流量的 UTC 自然月；其他服务器保持面板主机本地时间不变。
+    """一次性迁移（20261215.1，2027-01-01 改向）：Oracle 的流量重置周期
+    按北京时间（UTC+8）计算，对齐甲骨文后台调成北京时间的统计窗口；
+    其他服务器保持面板主机本地时间不变。
     识别顺序：id/名称含 oracle 或甲骨文；找不到时退而用唯一一台
     reset_day=1 且配额 10000/10240GB 的服务器（旧十进制口径和新 GiB 口径都认）。
     已显式设置 period_tz 的不覆盖。
@@ -391,7 +392,7 @@ def _migrate_period_tz(cfg):
             matched = fallback
     for srv in matched:
         if not srv.get("period_tz"):
-            srv["period_tz"] = "utc"
+            srv["period_tz"] = "local"
     cfg["period_tz_migrated_20261215"] = True
     try:
         save_config(cfg)
@@ -409,7 +410,7 @@ def _migrate_show_alive(cfg):
     if cfg.get("show_alive_migrated_20261216"):
         return
     for srv in cfg.get("servers", []) or []:
-        if period_tz(srv) == "utc":
+        if is_oracle_type(srv):
             if "show_alive" not in srv:
                 srv["show_alive"] = True
             if not (srv.get("created_manual") or "").strip():
@@ -2963,8 +2964,11 @@ def next_reset(dt, reset_day):
 
 
 def period_tz(srv):
-    """服务器流量重置周期时区：utc=按 UTC 零点重置（Oracle 对齐官方），
-    其他/未设置=面板主机本地时间（原有行为不变）。"""
+    """服务器流量重置周期时区：甲骨文一律北京时间（UTC+8，2027-01-01
+    Alex 定，对齐甲骨文后台北京时间统计窗口），不管以前存的什么；
+    utc=按 UTC 零点重置（其他商家可选），其他/未设置=面板主机本地时间。"""
+    if is_oracle_type(srv or {}):
+        return "beijing"
     return "utc" if str((srv or {}).get("period_tz", "")).strip().lower() == "utc" else "local"
 
 
@@ -2975,6 +2979,8 @@ def period_now(srv, ts=None):
         ts = time.time()
     if period_tz(srv) == "utc":
         return datetime.fromtimestamp(ts, timezone.utc).replace(tzinfo=None)
+    if period_tz(srv) == "beijing":
+        return datetime.fromtimestamp(ts, timezone(timedelta(hours=8))).replace(tzinfo=None)
     return datetime.fromtimestamp(ts)
 
 
@@ -2987,6 +2993,8 @@ def next_reset_ts(srv, ts=None):
     nr = next_reset(period_now(srv, ts), srv.get("reset_day", 1))
     if period_tz(srv) == "utc":
         return int(nr.replace(tzinfo=timezone.utc).timestamp())
+    if period_tz(srv) == "beijing":
+        return int(nr.replace(tzinfo=timezone(timedelta(hours=8))).timestamp())
     return int(nr.timestamp())
 
 
@@ -7033,7 +7041,7 @@ def add_server(server_id, name, country="", quota_gb="0", net_mode="tx", reset_d
         "id": internal_id, "account_id": account_id_of(siblings[0]) if siblings else server_id, "name": name, "token": token,
         "flag": "", "country": cc, "tags": [], "quota_gb": q, "quota_unit": "gib", "reset_day": rd, "net_mode": mode,
         "expire_date": exp, "last_ip": "",
-        "period_tz": "utc" if _is_oracle_server({"id": server_id, "name": name}) else "local",
+        "period_tz": "local",
         "show_alive": True, "show_alive_set": True, "server_type": "auto",
         "created_manual": "",
     })
@@ -7655,12 +7663,17 @@ def set_reset(server_id, day_str):
 
 def set_period_tz(server_id, tz):
     tz = (tz or "").strip().lower()
-    if tz not in ("utc", "local"):
-        print("时区不对，只能填 utc（按 UTC 零点重置，如 Oracle）或 local（面板主机本地时间）")
+    if tz not in ("utc", "local", "beijing"):
+        print("时区不对，只能填 utc（按 UTC 零点重置）或 local（面板主机本地时间）；甲骨文固定北京时间不用改")
         return
     cfg = load_config()
     for s in cfg.get("servers", []):
         if s.get("id") == server_id:
+            if is_oracle_type(s):
+                s["period_tz"] = "local"
+                save_config(cfg)
+                print("甲骨文服务器固定按北京时间（UTC+8）重置流量，已是北京时间，不用改")
+                return
             s["period_tz"] = tz
             save_config(cfg)
             print("已设置：%s 的流量重置周期按 %s 计算（只改了这一台）" % (
