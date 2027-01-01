@@ -114,7 +114,7 @@ UPDATER_PATH = os.path.join(BASE, "updater.sh")
 UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
 
 # 版本号单一出处（定版号待父级统一通知后改这一处 + README/setup 菜单）
-PANEL_VERSION = "v20270101.4"
+PANEL_VERSION = "v20270101.5"
 
 LOCK = threading.Lock()
 STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
@@ -1370,6 +1370,20 @@ def _clean_int(v):
         return 0
 
 
+def known_alt_plan(name, stock_url):
+    # Dedirock promo LA: merchant pages 403 Worker AND probes, probe
+    # chain can never return a verdict (2027-01-01). KiX aggregator
+    # rechecks this exact plan every 30 minutes.
+    name, stock_url = str(name or ""), str(stock_url or "")
+    if (re.search(r"dedirock\.com", stock_url, re.I) and re.search(r"promo", stock_url, re.I)
+            and re.search(r"los-angeles|\bla\b", stock_url, re.I)) or \
+       (re.search(r"促销|promo", name, re.I) and re.search(r"2\s*gb", name, re.I)
+            and re.search(r"洛杉矶|los angeles", name, re.I)):
+        return {"alt_url": "https://cloud.kixtools.com/en/provider/dedirock",
+                "alt_name": "Promo 2 GB KVM VPS LA"}
+    return {}
+
+
 def normalize_restock_plan(p):
     if not isinstance(p, dict):
         return None
@@ -1388,7 +1402,10 @@ def normalize_restock_plan(p):
         "stock_url": stock_url,
         "order_url": _clean_text(p.get("order_url"), 600),
         "fallback_url": _clean_text(p.get("fallback_url"), 600) or seed.get("fallback_url", ""),
-        "alt_url": _clean_text(p.get("alt_url"), 600) or seed.get("alt_url", ""),
+        "alt_url": _clean_text(p.get("alt_url"), 600) or seed.get("alt_url", "")
+            or known_alt_plan(name, stock_url).get("alt_url", ""),
+        "alt_name": _clean_text(p.get("alt_name"), 120)
+            or known_alt_plan(name, stock_url).get("alt_name", ""),
         "enabled": p.get("enabled") is not False,
         "status": status,
         "last_result": p.get("last_result") if p.get("last_result") in ("in", "out", "unknown", "") else "",
@@ -1760,7 +1777,7 @@ def _marker_verdict(text):
     return "unknown"
 
 
-def parse_stock(html_text, plan_name=""):
+def parse_stock(html_text, plan_name="", alt_name=""):
     raw = str(html_text or "")
     avail_m = re.search(r'"availability"\s*:\s*"[^"]*?(OutOfStock|SoldOut|InStock|PreOrder)"', raw, re.I) \
         or re.search(r"availability[^<]{0,40}?(OutOfStock|SoldOut|InStock)", raw, re.I)
@@ -1775,15 +1792,16 @@ def parse_stock(html_text, plan_name=""):
     deploy = _deploy_page_verdict(text.lower())
     if deploy:
         return deploy
-    words = [w for w in re.split(r"[\s·]+", str(plan_name or "")) if w]
     cand_set = []
-    for n in range(len(words), 1, -1):
-        cand_set.append(" ".join(words[len(words) - n:]))
-    if len(words) > 2:
-        cand_set.append(" ".join(words[1:]))
-    for w in words:
-        if re.search(r"[A-Za-z]", w) and re.search(r"\d", w) and len(w) >= 3:
-            cand_set.append(w)
+    for nm in (plan_name, alt_name):
+        words = [w for w in re.split(r"[\s·]+", str(nm or "")) if w]
+        for n in range(len(words), 1, -1):
+            cand_set.append(" ".join(words[len(words) - n:]))
+        if len(words) > 2:
+            cand_set.append(" ".join(words[1:]))
+        for w in words:
+            if re.search(r"[A-Za-z]", w) and re.search(r"\d", w) and len(w) >= 3:
+                cand_set.append(w)
     tokens = sorted({w for w in cand_set if len(w) >= 3}, key=len, reverse=True)
     lower = text.lower()
     for tok in tokens:
@@ -1807,9 +1825,24 @@ def parse_stock(html_text, plan_name=""):
         out_after, out_before = dists(_OUT_MARKERS)
         for mm in re.finditer(r"\b[1-9]\d*\s*available\b|[1-9]\d*\s*个可用", wl):
             (in_after if mm.start() >= at else in_before).append(abs(mm.start() - at))
+        # Card-header badge (KiX): exact in/out-of-stock badge ending
+        # within a brand word before the name counts; a previous
+        # plan's Order Now / N Available before the name must not leak.
+        def badge_dist(markers):
+            best = float("inf")
+            for mk in markers:
+                j = wl.find(mk)
+                while j >= 0:
+                    gap = at - (j + len(mk))
+                    if 0 <= gap <= 24:
+                        best = min(best, at - j)
+                    j = wl.find(mk, j + 1)
+            return best
         use_after = bool(in_after or out_after)
-        in_dist = min(in_after if use_after else in_before, default=float("inf"))
-        out_dist = min(out_after if use_after else out_before, default=float("inf"))
+        in_dist = min(min(in_after if use_after else in_before, default=float("inf")),
+                      badge_dist(["in stock", "有货"]))
+        out_dist = min(min(out_after if use_after else out_before, default=float("inf")),
+                       badge_dist(["out of stock", "sold out", "售罄"]))
         if in_dist == float("inf") and out_dist == float("inf"):
             verdict = "unknown"
         else:
@@ -2401,7 +2434,9 @@ def queue_probe_task(rcfg, plan, now_sec):
     if existing and existing["urls"] == urls and now_sec - existing["queued_at"] < 600:
         return existing
     rcfg["probe_tasks"] = [t for t in rcfg["probe_tasks"] if t["plan_id"] != plan["id"]]
-    task = {"plan_id": plan["id"], "name": plan["name"], "urls": urls,
+    task = {"plan_id": plan["id"],
+            "name": plan["name"] + " " + plan["alt_name"] if plan.get("alt_name") else plan["name"],
+            "urls": urls,
             "nonce": "%s-%d-%s" % (plan["id"], now_sec, secrets.token_hex(3)),
             "queued_at": now_sec, "assigned_to": "", "assigned_at": 0,
             "tried": list(existing["tried"]) if existing and existing["urls"] == urls else []}
@@ -2528,7 +2563,8 @@ def apply_probe_results(cfg, rcfg, results, now_sec, server_id="", probe_count=3
                 diag_parts.append("%s%s%s" % (label, pg["status"] or "失败",
                                               "人机验证" if is_challenge_page(pg["text"]) else ""))
                 continue
-            v = parse_stock(pg["text"], plan["name"])
+            v = parse_stock(pg["text"], plan["name"],
+                            plan.get("alt_name", "") if label == "聚合站" else "")
             note = stock_hit(pg["text"], plan["name"])
             if label == "聚合站":
                 fresh = alt_freshness(pg["text"], now_sec)
@@ -2621,7 +2657,8 @@ def run_restock_tick(cfg, rcfg, now_sec, fetch_fn=None, notify_fn=None,
                 continue
             tried_urls.add(url)
             alt = cached_fetch(url)
-            av = parse_stock(alt["text"], plan["name"]) if alt["ok"] else "unknown"
+            av = parse_stock(alt["text"], plan["name"],
+                             plan.get("alt_name", "") if label == "聚合站" else "") if alt["ok"] else "unknown"
             note = stock_hit(alt["text"], plan["name"]) if alt["ok"] else ""
             if label == "聚合站" and alt["ok"]:
                 fresh = alt_freshness(alt["text"], now_sec)
@@ -5700,7 +5737,7 @@ function renderRestock() {
       : p.status === "in" ? '<span class="rstatus in">有货</span>'
       : p.status === "out" ? '<span class="rstatus out">售罄</span>'
       : '<span class="rstatus unknown">未查</span>';
-    if (p.last_result === "unknown") st = '<span class="rstcol">' + st + '<span class="rerr">' + esc(p.last_error || "等下一轮检查确认原因") + '</span><button type="button" class="rfix" onclick="event.stopPropagation();fixRestockPlan(this,\'' + esc(p.id) + '\')">修复</button></span>';
+    if (p.last_result === "unknown") st = '<span class="rstcol">' + st + '<span class="rerr">' + esc(p.last_error || "等下一轮检查确认原因") + (p.last_diag ? '<br>' + esc(p.last_diag) : '') + '</span><button type="button" class="rfix" onclick="event.stopPropagation();fixRestockPlan(this,\'' + esc(p.id) + '\')">修复</button></span>';
     var newMark = p.unseen
       ? '<button type="button" class="rnew" onclick="event.stopPropagation();ackRestockPlan(\'' + esc(p.id) + '\')">🟢 新货上架 · 点我确认</button>'
       : "";
@@ -5798,6 +5835,8 @@ function fixRestockPlan(btn, id) {
   rPost({ action: "fix_plan", id: id }).then(function (d) {
     if (d && d.restock) { restockCfg = d.restock; syncRestockBtn(); renderRestock(); }
     if (d && d.error) alert(d.error);
+    var fp = restockCfg && restockCfg.plans.filter(function (x) { return x.id === id; })[0];
+    if (fp && fp.last_result === "unknown" && !d.error) alert("已重查，还是无法识别：" + (fp.last_error || "等探针回传") + "。探针回传后会自动刷新。");
     if (restockCfg && (restockCfg.probe_tasks || []).length) restockPollStart();
   }).catch(function () { btn.disabled = false; btn.textContent = "修复"; alert("修复失败，再试一次"); });
 }
