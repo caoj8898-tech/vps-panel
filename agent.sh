@@ -732,7 +732,10 @@ class GuardedRedirect(urllib.request.HTTPRedirectHandler):
 opener = urllib.request.build_opener(GuardedRedirect)
 KEYS = ["out of stock", "sold out", "available", "availability", "in stock",
         "add to cart", "order now", "configure", "root password", "coupon",
-        "promo", "last checked", "售罄", "缺货", "有货", "优惠码", "just a moment",
+        "promo", "last checked", "stock confirmed", "recorded as",
+        "售罄", "缺货", "有货", "无货", "已售完", "暂时无货", "个可用",
+        "立即购买", "立即订购", "现在购买", "登录部署", "立即部署", "部署服务器",
+        "优惠码", "just a moment",
         "one moment, please", "attention required", "verify you are human"]
 def snippet(text, name=""):
     low = text.lower()
@@ -783,6 +786,7 @@ for t in tasks[:8]:
     for u in (t.get("urls") or [])[:4]:
         u = str(u)[:600]
         if not public_url(u):
+            pages.append({"url": u, "status": 0, "text": ""})
             continue
         status, text = 0, ""
         try:
@@ -802,8 +806,7 @@ for t in tasks[:8]:
         except Exception:
             status, text = 0, ""
         pages.append({"url": u, "status": status, "text": text[:60000] if t.get("kind") == "fetch" else snippet(text, t.get("name", ""))})
-    if pages:
-        results.append({"nonce": nonce, "plan_id": str(t.get("plan_id", ""))[:64], "pages": pages})
+    results.append({"nonce": nonce, "plan_id": str(t.get("plan_id", ""))[:64], "pages": pages})
 try:
     with open(state_file, "w") as f:
         f.write(" ".join(sorted(seen)[-64:]))

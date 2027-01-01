@@ -114,7 +114,7 @@ UPDATER_PATH = os.path.join(BASE, "updater.sh")
 UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
 
 # 版本号单一出处（定版号待父级统一通知后改这一处 + README/setup 菜单）
-PANEL_VERSION = "v20270101.2"
+PANEL_VERSION = "v20270101.3"
 
 LOCK = threading.Lock()
 STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
@@ -1393,6 +1393,9 @@ def normalize_restock_plan(p):
         "status": status,
         "last_result": p.get("last_result") if p.get("last_result") in ("in", "out", "unknown", "") else "",
         "last_checked_at": _clean_int(p.get("last_checked_at")),
+        # last_fix_at: 只记修复按钮点击。限流不能用 last_checked_at
+        # （自动轮会打），否则自动查完首次点修复被误拦几秒后再点。
+        "last_fix_at": _clean_int(p.get("last_fix_at")),
         "coupon": _clean_text(p.get("coupon"), 64),
         "coupon_note": _clean_text(p.get("coupon_note"), 200),
         "coupon_at": _clean_int(p.get("coupon_at")),
@@ -2392,10 +2395,16 @@ def queue_probe_task(rcfg, plan, now_sec):
     urls = urls[:4]
     if not urls:
         return None
+    existing = next((t for t in rcfg["probe_tasks"] if t["plan_id"] == plan["id"]), None)
+    # 探针可能已领取、下次上报回传；换 nonce 会丢弃在途回传并清 tried，
+    # 轮换永不走完、一直探针代查中（Dedirock 促销档）。新鲜任务保留。
+    if existing and existing["urls"] == urls and now_sec - existing["queued_at"] < 600:
+        return existing
     rcfg["probe_tasks"] = [t for t in rcfg["probe_tasks"] if t["plan_id"] != plan["id"]]
     task = {"plan_id": plan["id"], "name": plan["name"], "urls": urls,
             "nonce": "%s-%d-%s" % (plan["id"], now_sec, secrets.token_hex(3)),
-            "queued_at": now_sec, "assigned_to": "", "assigned_at": 0, "tried": []}
+            "queued_at": now_sec, "assigned_to": "", "assigned_at": 0,
+            "tried": list(existing["tried"]) if existing and existing["urls"] == urls else []}
     rcfg["probe_tasks"].append(task)
     return task
 
@@ -2430,15 +2439,20 @@ def fetch_task_stage(task, now_sec):
 
 def take_probe_tasks(rcfg, server_id, now_sec):
     """上报的 Agent 可领取的任务：未分配/分给自己/分配过期。计划任务
-    静默 600 秒轮换，自动获取任务 140 秒轮换；同机重领不刷新时间。"""
+    静默 180 秒轮换，自动获取任务 140 秒轮换；同机重领不刷新时间。"""
     out = []
     for t in rcfg["probe_tasks"]:
         if now_sec - t["queued_at"] > 3600:
             continue
         if server_id in t["tried"]:
             continue
-        if t["assigned_to"] and t["assigned_to"] != server_id and now_sec - t["assigned_at"] < 600:
+        if t["assigned_to"] and t["assigned_to"] != server_id and now_sec - t["assigned_at"] < 180:
             continue
+        if t["assigned_to"] and t["assigned_to"] != server_id:
+            if t["assigned_to"] not in t["tried"]:
+                t["tried"].append(t["assigned_to"])
+            if server_id in t["tried"]:
+                continue
         if t["assigned_to"] != server_id:
             t["assigned_to"] = server_id
             t["assigned_at"] = now_sec
@@ -6650,11 +6664,17 @@ class Handler(BaseHTTPRequestHandler):
                 if not plan["enabled"]:
                     return self._send_json({"ok": False, "error": "这一档开关关着，先打开再修复",
                                             "restock": restock_view(rcfg, now)}, 409)
-                wait = 10 - (now - (plan["last_checked_at"] or 0))
-                if plan["last_checked_at"] and wait > 0:
+                wait = 10 - (now - (plan.get("last_fix_at") or 0))
+                if plan.get("last_fix_at") and wait > 0:
                     return self._send_json({"ok": False, "wait_sec": wait,
                         "error": "刚查过，%d 秒后再点修复" % wait,
                         "restock": restock_view(rcfg, now)}, 429)
+                plan["last_fix_at"] = now
+                self.cfg["restock"] = rcfg
+                try:
+                    save_config(self.cfg)
+                except Exception:
+                    pass
                 res = check_restock(self.cfg, now, force=True, only_plan_id=plan["id"])
                 return self._send_json({"ok": True, "checked": res["checked"],
                                         "notified": res["notified"],
@@ -8742,7 +8762,10 @@ class GuardedRedirect(urllib.request.HTTPRedirectHandler):
 opener = urllib.request.build_opener(GuardedRedirect)
 KEYS = ["out of stock", "sold out", "available", "availability", "in stock",
         "add to cart", "order now", "configure", "root password", "coupon",
-        "promo", "last checked", "售罄", "缺货", "有货", "优惠码", "just a moment",
+        "promo", "last checked", "stock confirmed", "recorded as",
+        "售罄", "缺货", "有货", "无货", "已售完", "暂时无货", "个可用",
+        "立即购买", "立即订购", "现在购买", "登录部署", "立即部署", "部署服务器",
+        "优惠码", "just a moment",
         "one moment, please", "attention required", "verify you are human"]
 def snippet(text, name=""):
     low = text.lower()
@@ -8793,6 +8816,7 @@ for t in tasks[:8]:
     for u in (t.get("urls") or [])[:4]:
         u = str(u)[:600]
         if not public_url(u):
+            pages.append({"url": u, "status": 0, "text": ""})
             continue
         status, text = 0, ""
         try:
@@ -8812,8 +8836,7 @@ for t in tasks[:8]:
         except Exception:
             status, text = 0, ""
         pages.append({"url": u, "status": status, "text": text[:60000] if t.get("kind") == "fetch" else snippet(text, t.get("name", ""))})
-    if pages:
-        results.append({"nonce": nonce, "plan_id": str(t.get("plan_id", ""))[:64], "pages": pages})
+    results.append({"nonce": nonce, "plan_id": str(t.get("plan_id", ""))[:64], "pages": pages})
 try:
     with open(state_file, "w") as f:
         f.write(" ".join(sorted(seen)[-64:]))
