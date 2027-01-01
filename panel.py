@@ -36,7 +36,7 @@ UPDATER_PATH = os.path.join(BASE, "updater.sh")
 UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
 
 # 版本号单一出处（定版号待父级统一通知后改这一处 + README/setup 菜单）
-PANEL_VERSION = "v20270101.1"
+PANEL_VERSION = "v20270101.2"
 
 LOCK = threading.Lock()
 STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
@@ -290,7 +290,7 @@ def _is_oracle_server(srv):
 
 def _migrate_period_tz(cfg):
     """一次性迁移（20261215.1，2027-01-01 改向）：Oracle 的流量重置周期
-    按北京时间（UTC+8）计算，对齐甲骨文后台调成北京时间的统计窗口；
+    按 UTC 计算（甲骨文官方流量周期是 UTC 自然月）；
     其他服务器保持面板主机本地时间不变。
     识别顺序：id/名称含 oracle 或甲骨文；找不到时退而用唯一一台
     reset_day=1 且配额 10000/10240GB 的服务器（旧十进制口径和新 GiB 口径都认）。
@@ -314,7 +314,7 @@ def _migrate_period_tz(cfg):
             matched = fallback
     for srv in matched:
         if not srv.get("period_tz"):
-            srv["period_tz"] = "local"
+            srv["period_tz"] = "utc"
     cfg["period_tz_migrated_20261215"] = True
     try:
         save_config(cfg)
@@ -2886,11 +2886,12 @@ def next_reset(dt, reset_day):
 
 
 def period_tz(srv):
-    """服务器流量重置周期时区：甲骨文一律北京时间（UTC+8，2027-01-01
-    Alex 定，对齐甲骨文后台北京时间统计窗口），不管以前存的什么；
-    utc=按 UTC 零点重置（其他商家可选），其他/未设置=面板主机本地时间。"""
+    """服务器流量重置周期时区：甲骨文一律 UTC（官方流量周期是 UTC
+    自然月；v20270101.1 的北京时间重置已于 2027-01-01 撤销），不管
+    以前存的什么；utc=按 UTC 零点重置（其他商家可选），其他/未设置=
+    面板主机本地时间。"""
     if is_oracle_type(srv or {}):
-        return "beijing"
+        return "utc"
     return "utc" if str((srv or {}).get("period_tz", "")).strip().lower() == "utc" else "local"
 
 
@@ -7586,15 +7587,15 @@ def set_reset(server_id, day_str):
 def set_period_tz(server_id, tz):
     tz = (tz or "").strip().lower()
     if tz not in ("utc", "local", "beijing"):
-        print("时区不对，只能填 utc（按 UTC 零点重置）或 local（面板主机本地时间）；甲骨文固定北京时间不用改")
+        print("时区不对，只能填 utc（按 UTC 零点重置）或 local（面板主机本地时间）；甲骨文固定 UTC 不用改")
         return
     cfg = load_config()
     for s in cfg.get("servers", []):
         if s.get("id") == server_id:
             if is_oracle_type(s):
-                s["period_tz"] = "local"
+                s["period_tz"] = "utc"
                 save_config(cfg)
-                print("甲骨文服务器固定按北京时间（UTC+8）重置流量，已是北京时间，不用改")
+                print("甲骨文服务器固定按 UTC 重置流量（官方 UTC 自然月），已是 UTC，不用改")
                 return
             s["period_tz"] = tz
             save_config(cfg)
