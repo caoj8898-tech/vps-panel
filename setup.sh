@@ -114,7 +114,7 @@ UPDATER_PATH = os.path.join(BASE, "updater.sh")
 UPDATE_STATUS_PATH = os.path.join(BASE, "update-status.json")
 
 # 版本号单一出处（定版号待父级统一通知后改这一处 + README/setup 菜单）
-PANEL_VERSION = "v20261231.13"
+PANEL_VERSION = "v20270101.2"
 
 LOCK = threading.Lock()
 STATE = {}  # server_id -> 运行时状态（最近一次上报、速率、速率历史）
@@ -368,7 +368,7 @@ def _is_oracle_server(srv):
 
 def _migrate_period_tz(cfg):
     """一次性迁移（20261215.1，2027-01-01 改向）：Oracle 的流量重置周期
-    按 UTC 计算（甲骨文官方流量周期是 UTC 自然月）；
+    按北京时间（UTC+8）计算，对齐甲骨文后台调成北京时间的统计窗口；
     其他服务器保持面板主机本地时间不变。
     识别顺序：id/名称含 oracle 或甲骨文；找不到时退而用唯一一台
     reset_day=1 且配额 10000/10240GB 的服务器（旧十进制口径和新 GiB 口径都认）。
@@ -392,7 +392,7 @@ def _migrate_period_tz(cfg):
             matched = fallback
     for srv in matched:
         if not srv.get("period_tz"):
-            srv["period_tz"] = "utc"
+            srv["period_tz"] = "local"
     cfg["period_tz_migrated_20261215"] = True
     try:
         save_config(cfg)
@@ -1319,14 +1319,18 @@ DEFAULT_RESTOCK_PLANS = [
     {"id": "seed-gc-la", "name": "绿云 BudgetKVMLA-2", "note": "洛杉矶 · 2核4G · 35G SSD · 4TB/月", "price": 25,
      "stock_url": "https://stock.pickmyvps.com/store/greencloud/budgetkvmla-2-dyt43ywoot",
      "order_url": "https://greencloudvps.com/billing/cart.php?a=add&pid=1587",
-     "fallback_url": "https://greencloudvps.com/billing/store/budget-kvm-sale"},
+     "fallback_url": "https://greencloudvps.com/billing/store/budget-kvm-sale",
+     "alt_url": "https://vpscost.com/en/plan/greencloudvps-budgetkvmla-2"},
     {"id": "seed-gc-sjc", "name": "绿云 BudgetKVMSJC-2", "note": "圣何塞 · 2核4G · 35G SSD · 4TB/月", "price": 25,
      "stock_url": "https://stock.pickmyvps.com/store/greencloud/budgetkvmsjc-2-p24b8l6n4u",
      "order_url": "https://greencloudvps.com/billing/cart.php?a=add&pid=837",
-     "fallback_url": "https://greencloudvps.com/billing/store/budget-kvm-sale"},
+     "fallback_url": "https://greencloudvps.com/billing/store/budget-kvm-sale",
+     "alt_url": "https://vpscost.com/en/plan/greencloudvps-budgetkvmsjc-2"},
     {"id": "seed-gc-az", "name": "绿云 BudgetKVMAZ-2", "note": "凤凰城 · 2核4G · 35G SSD · 4TB/月", "price": 25,
      "stock_url": "https://stock.pickmyvps.com/store/greencloud/budgetkvmaz-2-wo17t2h5c7",
-     "order_url": "https://greencloudvps.com/billing/store/budget-kvm-sale"},
+     "order_url": "https://greencloudvps.com/billing/store/budget-kvm-sale",
+     "fallback_url": "https://greencloudvps.com/billing/store/budget-kvm-sale",
+     "alt_url": "https://vpscost.com/en/plan/greencloudvps-budgetkvmaz-2"},
     {"id": "seed-ssw-west", "name": "SoftShellWeb USA-West-S2", "note": "圣何塞 · 2核2G · 40G SSD · 3TB/月", "price": 21.95,
      "stock_url": "https://softshellweb.com/client/store/summer-mega-sale-2025",
      "order_url": "https://softshellweb.com/client/store/summer-mega-sale-2025"},
@@ -1335,7 +1339,8 @@ DEFAULT_RESTOCK_PLANS = [
      "order_url": "https://softshellweb.com/client/store/summer-mega-sale-2025"},
     {"id": "seed-rn-bf", "name": "RackNerd 黑五 1GB", "note": "多机房 · 1核1G · 20G SSD · 3TB/月", "price": 15.98,
      "stock_url": "https://my.racknerd.com/cart.php?a=add&pid=968",
-     "order_url": "https://my.racknerd.com/cart.php?a=add&pid=968"},
+     "order_url": "https://my.racknerd.com/cart.php?a=add&pid=968",
+     "alt_url": "https://vpscost.com/en/plan/racknerd-1-gb-kvm-vps-black-friday-2026"},
     {"id": "seed-tna", "name": "TNAHosting SSD KVM 1GB", "note": "芝加哥 · 2核1G · 30G SSD · 15TB/月", "price": 16,
      "stock_url": "https://tnahosting.net/billing/index.php/store/kvm-ssd/ssd-kvm-1gb",
      "order_url": "https://tnahosting.net/billing/index.php/store/kvm-ssd/ssd-kvm-1gb",
@@ -1811,6 +1816,16 @@ def parse_stock(html_text, plan_name=""):
         if lower.find(tok.lower(), i + 1) < 0 and len(text) < 6000:
             break
         return "unknown"
+    # 同系列型号在页、这一档不在（绿云分类页下架圣何塞档）：别人的
+    # 标记不能判这一档，无标记交给下一环聚合站。
+    model_tok = next((m.group(0) for t in tokens
+                      for m in [re.search(r"[A-Za-z]{4,}[A-Za-z0-9]*-\d+", t)] if m), "")
+    if model_tok:
+        prefix = model_tok[:6].lower()
+        siblings = re.findall(r"[A-Za-z]{4,}[A-Za-z0-9]*-\d+", text)
+        if any(t.lower().startswith(prefix) and t.lower() != model_tok.lower()
+               for t in siblings):
+            return "unknown"
     return _marker_verdict(text)
 
 
@@ -1835,6 +1850,13 @@ _MONTHS = {m: i for i, m in enumerate(
 
 def alt_freshness(html_text, now_sec):
     text = html_to_text(html_text)
+    iso = re.search(r"(?:stock confirmed|last check(?:ed| attempt)?)\s*:?\s*(\d{4})-(\d{1,2})-(\d{1,2})",
+                    text, re.I)
+    if iso:
+        y, mo, d = int(iso.group(1)), int(iso.group(2)) - 1, int(iso.group(3))
+        t = datetime(y, mo + 1, d, tzinfo=timezone.utc).timestamp()
+        return {"ageDays": max(0, int((now_sec - t) // 86400)),
+                "label": "%d-%d" % (mo + 1, d)}
     m = re.search(r"last checked\s+([A-Za-z]{3})[a-z]*\s+(\d{1,2}),?\s+(\d{4})", text, re.I)
     if m and m.group(1).lower() in _MONTHS:
         mo, d, y = _MONTHS[m.group(1).lower()], int(m.group(2)), int(m.group(3))
@@ -2539,18 +2561,30 @@ def apply_probe_results(cfg, rcfg, results, now_sec, server_id="", probe_count=3
 
 
 def run_restock_tick(cfg, rcfg, now_sec, fetch_fn=None, notify_fn=None,
-                     persist_fn=None, probe_available=False, force=False):
+                     persist_fn=None, probe_available=False, force=False, only_plan_id=""):
     if not rcfg["enabled"]:
         return {"ran": False, "checked": 0, "notified": []}
-    if not force and rcfg["last_check_at"] and now_sec - rcfg["last_check_at"] < rcfg["interval_min"] * 60:
+    if not force and not only_plan_id and rcfg["last_check_at"] and now_sec - rcfg["last_check_at"] < rcfg["interval_min"] * 60:
         return {"ran": False, "checked": 0, "notified": []}
-    rcfg["last_check_at"] = now_sec
+    if not only_plan_id:
+        rcfg["last_check_at"] = now_sec
     notified, checked = [], 0
+    # 同商家共用页面（绿云分类页 x3）一轮只抓一次，逐档按名判定，
+    # 连环同秒命中正是 403 的来源。
+    page_cache = {}
+
+    def cached_fetch(url):
+        if url not in page_cache:
+            page_cache[url] = fetch_stock_page(url, fetch_fn)
+        return page_cache[url]
+
     for plan in rcfg["plans"][:RESTOCK_MAX_PLANS]:
         if not plan["enabled"]:
             continue
+        if only_plan_id and plan["id"] != only_plan_id:
+            continue
         checked += 1
-        page = fetch_stock_page(plan["stock_url"], fetch_fn)
+        page = cached_fetch(plan["stock_url"])
         verdict = parse_stock(page["text"], plan["name"]) if page["ok"] else "unknown"
         order_text = ""
         blocked = bool(page.get("blocked"))
@@ -2566,11 +2600,13 @@ def run_restock_tick(cfg, rcfg, now_sec, fetch_fn=None, notify_fn=None,
         diag = ["库存页%s%s" % (page.get("status") or "失败",
                                 stock_hit(page["text"], plan["name"]) if page["ok"] else "")]
         verdict_src = "库存页" if verdict != "unknown" else ""
+        tried_urls = {plan["stock_url"]}
         for label, url in (("下单页", plan["order_url"]), ("备用页", plan["fallback_url"]),
                            ("聚合站", plan["alt_url"])):
-            if verdict != "unknown" or not url or url == plan["stock_url"]:
+            if verdict != "unknown" or not url or url in tried_urls:
                 continue
-            alt = fetch_stock_page(url, fetch_fn)
+            tried_urls.add(url)
+            alt = cached_fetch(url)
             av = parse_stock(alt["text"], plan["name"]) if alt["ok"] else "unknown"
             note = stock_hit(alt["text"], plan["name"]) if alt["ok"] else ""
             if label == "聚合站" and alt["ok"]:
@@ -2604,7 +2640,7 @@ def run_restock_tick(cfg, rcfg, now_sec, fetch_fn=None, notify_fn=None,
         if verdict == "in" and plan["status"] != "in" and not order_text \
                 and plan["order_url"] and plan["order_url"] != plan["stock_url"] \
                 and not parse_coupon(page["text"])["code"]:
-            order_page = fetch_stock_page(plan["order_url"], fetch_fn)
+            order_page = cached_fetch(plan["order_url"])
             if order_page["ok"]:
                 order_text = order_page["text"]
         rcfg["probe_tasks"] = [t for t in rcfg["probe_tasks"] if t["plan_id"] != plan["id"]]
@@ -2619,7 +2655,7 @@ def _probe_online_count(now_sec):
     return sum(1 for st in STATE.values() if now_sec - int(st.get("last_ts") or 0) < 180)
 
 
-def check_restock(cfg, now_sec=None, force=False, fetch_fn=None, senders=None):
+def check_restock(cfg, now_sec=None, force=False, fetch_fn=None, senders=None, only_plan_id=""):
     """一轮补货检查（alert_loop 每分钟调用，内部按间隔判到期）。
     总开关关/监控暂停标记时不查、不推进 last_check_at。"""
     now_sec = now_sec or int(time.time())
@@ -2643,7 +2679,7 @@ def check_restock(cfg, now_sec=None, force=False, fetch_fn=None, senders=None):
 
         res = run_restock_tick(cfg, rcfg, now_sec, fetch_fn=fetch_fn, notify_fn=notify_fn,
                                persist_fn=persist, probe_available=_probe_online_count(now_sec) > 0,
-                               force=force)
+                               force=force, only_plan_id=only_plan_id)
         cfg["restock"] = rcfg
         if json.dumps(rcfg, sort_keys=True, ensure_ascii=False) != before:
             try:
@@ -2964,10 +3000,9 @@ def next_reset(dt, reset_day):
 
 
 def period_tz(srv):
-    """服务器流量重置周期时区：甲骨文一律 UTC（官方流量周期是 UTC
-    自然月；v20270101.1 的北京时间重置已于 2027-01-01 撤销），不管
-    以前存的什么；utc=按 UTC 零点重置（其他商家可选），其他/未设置=
-    面板主机本地时间。"""
+    """服务器流量重置周期时区：甲骨文官方流量周期是 UTC 自然月，
+    甲骨文一律 UTC，不管以前存的什么；utc=按 UTC 零点重置
+    （其他商家可选），其他/未设置=面板主机本地时间。"""
     if is_oracle_type(srv or {}):
         return "utc"
     return "utc" if str((srv or {}).get("period_tz", "")).strip().lower() == "utc" else "local"
@@ -4092,6 +4127,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .rnew { display: inline-block; white-space: nowrap; margin-top: 5px; border: 0; border-radius: 999px; background: #30d158; color: #fff; font-size: 12px; font-weight: 700; padding: 3px 10px; cursor: pointer; }
   .rrow.plan .grow { flex: 1 1 0; min-width: 0; }
   .rerr { display: block; font-size: 11px; color: #d98a1f; margin-top: 2px; white-space: normal; word-break: break-word; line-height: 1.45; }
+  .rfix { display: inline-block; margin-top: 4px; border: 1px solid #e8b26a; background: #fdf3e3; color: #b96f12; border-radius: 999px; font-size: 12px; font-weight: 700; padding: 3px 14px; cursor: pointer; }
+  .rfix:disabled { opacity: .55; cursor: default; }
   @media (min-width: 521px) { .sheet.rsheet { max-width: 720px; } }
   .rstcol { display: block; text-align: right; flex: none; width: 230px; }
   .rsheet { max-height: 88vh; max-width: 100vw; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
@@ -5649,7 +5686,7 @@ function renderRestock() {
       : p.status === "in" ? '<span class="rstatus in">有货</span>'
       : p.status === "out" ? '<span class="rstatus out">售罄</span>'
       : '<span class="rstatus unknown">未查</span>';
-    if (p.last_result === "unknown") st = '<span class="rstcol">' + st + '<span class="rerr">' + esc(p.last_error || "等下一轮检查确认原因") + '</span></span>';
+    if (p.last_result === "unknown") st = '<span class="rstcol">' + st + '<span class="rerr">' + esc(p.last_error || "等下一轮检查确认原因") + '</span><button type="button" class="rfix" onclick="event.stopPropagation();fixRestockPlan(this,\'' + esc(p.id) + '\')">修复</button></span>';
     var newMark = p.unseen
       ? '<button type="button" class="rnew" onclick="event.stopPropagation();ackRestockPlan(\'' + esc(p.id) + '\')">🟢 新货上架 · 点我确认</button>'
       : "";
@@ -5740,6 +5777,15 @@ function copyRestockCoupon(btn, id) {
 function ackRestockPlan(id) {
   rPost({ action: "ack_plan", id: id }).then(applyRestock)
     .catch(function () { alert("确认失败，再试一次"); });
+}
+function fixRestockPlan(btn, id) {
+  if (btn.disabled) return;
+  btn.disabled = true; btn.textContent = "修复中…";
+  rPost({ action: "fix_plan", id: id }).then(function (d) {
+    if (d && d.restock) { restockCfg = d.restock; syncRestockBtn(); renderRestock(); }
+    if (d && d.error) alert(d.error);
+    if (restockCfg && (restockCfg.probe_tasks || []).length) restockPollStart();
+  }).catch(function () { btn.disabled = false; btn.textContent = "修复"; alert("修复失败，再试一次"); });
 }
 function openRestockEdit(id) {
   var p = restockCfg.plans.filter(function (x) { return x.id === id; })[0];
@@ -6591,6 +6637,28 @@ class Handler(BaseHTTPRequestHandler):
             # /api/restock 动作
             rcfg = restock_cfg(self.cfg, persist=True)
             action = str(data.get("action") or "")
+            if action == "fix_plan":
+                if not rcfg["enabled"]:
+                    return self._send_json({"ok": False, "error": "补货提醒总开关关着，先打开再修复",
+                                            "restock": restock_view(rcfg, now)}, 409)
+                if monitor_paused(self.cfg):
+                    return self._send_json({"ok": False, "error": "监控总开关暂停中，恢复监控后才能修复",
+                                            "restock": restock_view(rcfg, now)}, 409)
+                plan = next((x for x in rcfg["plans"] if x["id"] == str(data.get("id") or "")), None)
+                if not plan:
+                    return self._send_json({"error": "套餐不存在"}, 404)
+                if not plan["enabled"]:
+                    return self._send_json({"ok": False, "error": "这一档开关关着，先打开再修复",
+                                            "restock": restock_view(rcfg, now)}, 409)
+                wait = 10 - (now - (plan["last_checked_at"] or 0))
+                if plan["last_checked_at"] and wait > 0:
+                    return self._send_json({"ok": False, "wait_sec": wait,
+                        "error": "刚查过，%d 秒后再点修复" % wait,
+                        "restock": restock_view(rcfg, now)}, 429)
+                res = check_restock(self.cfg, now, force=True, only_plan_id=plan["id"])
+                return self._send_json({"ok": True, "checked": res["checked"],
+                                        "notified": res["notified"],
+                                        "restock": restock_view(restock_cfg(self.cfg), now)})
             if action == "check_now":
                 if not rcfg["enabled"]:
                     return self._send_json({"ok": False, "error": "补货提醒总开关关着，先打开再检查",
@@ -7664,7 +7732,7 @@ def set_reset(server_id, day_str):
 
 def set_period_tz(server_id, tz):
     tz = (tz or "").strip().lower()
-    if tz not in ("utc", "local", "beijing"):
+    if tz not in ("utc", "local"):
         print("时区不对，只能填 utc（按 UTC 零点重置）或 local（面板主机本地时间）；甲骨文固定 UTC 不用改")
         return
     cfg = load_config()
@@ -7673,7 +7741,7 @@ def set_period_tz(server_id, tz):
             if is_oracle_type(s):
                 s["period_tz"] = "utc"
                 save_config(cfg)
-                print("甲骨文服务器固定按 UTC 重置流量（官方 UTC 自然月），已是 UTC，不用改")
+                print("甲骨文服务器固定按 UTC 重置流量（官方 UTC 自然月），不用改")
                 return
             s["period_tz"] = tz
             save_config(cfg)
